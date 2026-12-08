@@ -1,24 +1,6 @@
-export type DeliveryStatus =
-	| 'blocked'
-	| 'dead'
-	| 'queued'
-	| 'ready'
-	| 'retry'
-	| 'sending'
-	| 'sent';
-
-export interface DeliveryJob {
-	version: 1;
-	deliveryId: number;
-}
-
-export interface DeliveryState {
-	id: number;
-	status: DeliveryStatus;
-	attemptCount: number;
-	availableAt: number;
-	leaseExpiresAt: number | null;
-}
+export type DeliveryStatus = 'blocked' | 'dead' | 'queued' | 'ready' | 'retry' | 'sending' | 'sent';
+export interface DeliveryJob { version: 1; deliveryId: number; }
+export interface DeliveryState { id: number; status: DeliveryStatus; attemptCount: number; availableAt: number; leaseExpiresAt: number | null; }
 
 export interface DeliveryLease {
 	deliveryId: number;

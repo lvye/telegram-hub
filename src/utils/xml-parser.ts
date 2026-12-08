@@ -1,74 +1,46 @@
 import { XMLParser as FastXmlParser } from 'fast-xml-parser';
 import { renderHtmlForTelegram } from '../delivery/telegram-html-serializer';
-import type { ParsedFeedItem } from '../parsers/types';
-import { decodeHtmlEntities } from './text';
+import type { ParsedFeedItem } from '../domain/ingestion';
+import { decodeHtmlEntities, escapeHtml, isRecord } from './text';
 
 type XmlRecord = Record<string, unknown>;
 type FeedKind = 'atom' | 'rss';
 
 const parser = new FastXmlParser({
-	allowBooleanAttributes: true,
-	ignoreAttributes: false,
-	ignoreDeclaration: true,
-	ignorePiTags: true,
-	parseAttributeValue: false,
-	parseTagValue: false,
-	processEntities: false,
-	// Feed namespace prefixes are arbitrary. Local names plus structural
-	// attributes are sufficient to distinguish Atom content from media content.
-	removeNSPrefix: true,
-	stopNodes: [
-		'*.description',
-		'*.encoded',
-		'*.summary',
-		'*.content',
-		'*.title',
-	],
-	trimValues: false,
+	allowBooleanAttributes: true, ignoreAttributes: false, ignoreDeclaration: true, ignorePiTags: true,
+	parseAttributeValue: false, parseTagValue: false, processEntities: false, removeNSPrefix: true,
+	stopNodes: ['*.description', '*.encoded', '*.summary', '*.content', '*.title'], trimValues: false,
 });
 
 export class XMLParser {
 	static parseRSS(content: string): ParsedFeedItem[] {
 		try {
-			if (containsDtdDeclaration(content)) {
-				throw new Error('DOCTYPE and ENTITY declarations are not supported');
-			}
-
+			if (containsDtdDeclaration(content)) throw new Error('DOCTYPE and ENTITY declarations are not supported');
 			const document = asRecord(parser.parse(content));
 			const { entries, kind } = findFeedEntries(document);
 			if (entries.length === 0) throw new Error('No items found in RSS or Atom feed');
-
 			return entries.map((entry) => this.parseBaseItem(entry, kind));
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			throw new Error(`Failed to parse RSS feed: ${message}`, { cause: error });
+			throw new Error(`Failed to parse RSS feed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
 		}
 	}
 
 	static parseDate(dateStr: string): string | null {
 		if (!dateStr) return null;
-		const timestamp = Date.parse(dateStr);
-		return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
+		const ts = Date.parse(dateStr);
+		return Number.isFinite(ts) ? new Date(ts).toISOString() : null;
 	}
 
 	private static parseBaseItem(entry: XmlRecord, kind: FeedKind): ParsedFeedItem {
 		const link = kind === 'atom' ? atomLink(entry.link) : xmlScalar(entry.link);
-		const description = kind === 'atom'
-			? firstAtomDescription(entry.content, entry.summary)
-			: firstDescription(entry.description, entry.encoded);
 		const imageCandidates = mediaImageUrls(entry.content);
-
 		return {
-			guid: kind === 'atom' ? xmlScalar(entry.id) || link : xmlScalar(entry.guid) || link,
+			guid: (kind === 'atom' ? xmlScalar(entry.id) : xmlScalar(entry.guid)) || link,
 			title: kind === 'atom' ? atomTitle(entry.title) : xmlScalar(entry.title),
-			description,
+			description: kind === 'atom' ? firstAtomDescription(entry.content, entry.summary) : firstDescription(entry.description, entry.encoded),
 			link,
-			pubDate: this.parseDate(kind === 'atom'
-				? xmlScalar(entry.published) || xmlScalar(entry.updated)
-				: xmlScalar(entry.pubDate)),
-			author: kind === 'atom'
-				? atomAuthor(entry.author)
-				: firstScalar(entry.creator),
+			pubDate: this.parseDate(kind === 'atom' ? xmlScalar(entry.published) || xmlScalar(entry.updated) : xmlScalar(entry.pubDate)),
+			author: kind === 'atom' ? atomAuthor(entry.author) : asArray(entry.creator).map(xmlScalar).find(Boolean),
 			image: imageCandidates[0] ?? null,
 			imageCandidates: imageCandidates.length > 0 ? imageCandidates : undefined,
 		};
@@ -76,77 +48,40 @@ export class XMLParser {
 }
 
 function findFeedEntries(document: XmlRecord): { entries: XmlRecord[]; kind: FeedKind } {
-	const rss = asRecord(document.rss);
-	const channel = asRecord(rss.channel ?? document.channel);
-	const rssItems = records(channel.item);
+	const rssItems = records(asRecord(asRecord(document.rss).channel ?? document.channel).item);
 	if (rssItems.length > 0) return { entries: rssItems, kind: 'rss' };
-
-	const atom = asRecord(document.feed);
-	const atomEntries = records(atom.entry);
-	if (atomEntries.length > 0) return { entries: atomEntries, kind: 'atom' };
-
-	const rdf = asRecord(document.RDF);
-	return { entries: records(rdf.item), kind: 'rss' };
+	const atomEntries = records(asRecord(document.feed).entry);
+	return atomEntries.length > 0 ? { entries: atomEntries, kind: 'atom' } : { entries: records(asRecord(document.RDF).item), kind: 'rss' };
 }
 
 function firstDescription(...values: unknown[]): string {
-	for (const value of values.flatMap(asArray)) {
-		const description = htmlSource(value);
-		if (description.trim()) return description;
-	}
-	return '';
+	return values.flatMap(asArray).map(htmlSource).find((d) => Boolean(d.trim())) ?? '';
 }
 
 function firstAtomDescription(...values: unknown[]): string {
 	for (const value of values.flatMap(asArray)) {
 		if (isMediaNode(value)) continue;
-		const description = atomTextConstruct(value);
-		if (description.trim()) return description;
+		const type = xmlScalar(asRecord(value)['@_type']).toLowerCase() || 'text';
+		const desc = type === 'text' || type.startsWith('text/plain') ? escapeHtml(xmlScalar(value)) : htmlSource(value);
+		if (desc.trim()) return desc;
 	}
 	return '';
 }
 
-function atomTextConstruct(value: unknown): string {
-	const record = asRecord(value);
-	const type = xmlScalar(record['@_type']).toLowerCase() || 'text';
-	return type === 'text' || type.startsWith('text/plain')
-		? escapeHtmlText(xmlScalar(value))
-		: htmlSource(value);
-}
-
 function atomTitle(value: unknown): string {
-	const record = asRecord(value);
-	const type = xmlScalar(record['@_type']).toLowerCase() || 'text';
-	if (type === 'text' || type.startsWith('text/plain')) return xmlScalar(value);
-	return renderHtmlForTelegram(htmlSource(value)).text;
+	const type = xmlScalar(asRecord(value)['@_type']).toLowerCase() || 'text';
+	return type === 'text' || type.startsWith('text/plain') ? xmlScalar(value) : renderHtmlForTelegram(htmlSource(value)).text;
 }
 
 function htmlSource(value: unknown): string {
 	const raw = rawScalar(value).trim();
-	if (!raw) return '';
-	if (raw.startsWith('<![CDATA[') && raw.endsWith(']]>')) {
-		return raw.slice('<![CDATA['.length, -']]>'.length).trim();
-	}
-
-	// stopNodes returns escaped HTML before the XML entity layer is decoded.
-	return decodeHtmlEntities(raw);
-}
-
-function firstScalar(value: unknown): string | undefined {
-	for (const candidate of asArray(value)) {
-		const scalar = xmlScalar(candidate);
-		if (scalar) return scalar;
-	}
-	return undefined;
+	return !raw ? '' : raw.startsWith('<![CDATA[') && raw.endsWith(']]>') ? raw.slice(9, -3).trim() : decodeHtmlEntities(raw);
 }
 
 function xmlScalar(value: unknown): string {
 	const raw = rawScalar(value).trim();
 	if (!raw) return '';
-	const withoutCdata = raw.startsWith('<![CDATA[') && raw.endsWith(']]>')
-		? raw.slice('<![CDATA['.length, -']]>'.length)
-		: raw;
-	return decodeHtmlEntities(withoutCdata).trim();
+	return decodeHtmlEntities(raw.startsWith('<![CDATA[') && raw.endsWith(']]>') ? raw.slice(9, -3) : raw).trim();
 }
 
 function rawScalar(value: unknown): string {
@@ -154,24 +89,19 @@ function rawScalar(value: unknown): string {
 	if (typeof value === 'string') return value;
 	if (typeof value === 'number' || typeof value === 'boolean') return String(value);
 	if (Array.isArray(value)) return rawScalar(value[0]);
-	const record = asRecord(value);
-	return rawScalar(record['#text'] ?? record['#cdata']);
+	const r = asRecord(value);
+	return rawScalar(r['#text'] ?? r['#cdata']);
 }
 
 function atomLink(value: unknown): string {
 	const links = records(value);
-	const preferred = links.find((link) => {
-		const relation = xmlScalar(link['@_rel']);
-		return !relation || relation === 'alternate';
-	}) ?? links[0];
-	if (preferred) return xmlScalar(preferred['@_href']) || xmlScalar(preferred['#text']);
-	return xmlScalar(value);
+	const pref = links.find((l) => { const rel = xmlScalar(l['@_rel']); return !rel || rel === 'alternate'; }) ?? links[0];
+	return pref ? xmlScalar(pref['@_href']) || xmlScalar(pref['#text']) : xmlScalar(value);
 }
 
 function atomAuthor(value: unknown): string | undefined {
-	for (const author of asArray(value)) {
-		const record = asRecord(author);
-		const name = xmlScalar(record.name) || xmlScalar(author);
+	for (const a of asArray(value)) {
+		const name = xmlScalar(asRecord(a).name) || xmlScalar(a);
 		if (name) return name;
 	}
 	return undefined;
@@ -179,74 +109,68 @@ function atomAuthor(value: unknown): string | undefined {
 
 function mediaImageUrls(value: unknown): string[] {
 	const urls: string[] = [];
-	for (const media of records(value)) {
-		if (!isMediaContent(media)) continue;
-		const url = xmlScalar(media['@_url']);
-		if (url) urls.push(url);
+	for (const m of records(value)) {
+		const med = xmlScalar(m['@_medium']).toLowerCase();
+		const typ = xmlScalar(m['@_type']).toLowerCase();
+		if (isMediaNode(m) && (med === 'image' || typ.startsWith('image/'))) {
+			const url = xmlScalar(m['@_url']);
+			if (url) urls.push(url);
+		}
 	}
 	return [...new Set(urls)];
 }
 
-function isMediaContent(value: unknown): boolean {
-	const media = asRecord(value);
-	const medium = xmlScalar(media['@_medium']).toLowerCase();
-	const type = xmlScalar(media['@_type']).toLowerCase();
-	return isMediaNode(media) && (medium === 'image' || type.startsWith('image/'));
+function isMediaNode(v: unknown): boolean {
+	const m = asRecord(v);
+	return Boolean(m['@_url'] ?? m['@_src']) && Boolean(m['@_medium'] ?? m['@_type']);
 }
 
-function isMediaNode(value: unknown): boolean {
-	const media = asRecord(value);
-	return Boolean(media['@_url'] ?? media['@_src'])
-		&& Boolean(media['@_medium'] ?? media['@_type']);
-}
-
-function containsDtdDeclaration(content: string): boolean {
+export function containsDtdDeclaration(content: string): boolean {
+	if (!content.includes('<!')) return false;
 	let index = 0;
 	while (index < content.length) {
-		if (content.startsWith('<![CDATA[', index)) {
-			const end = content.indexOf(']]>', index + '<![CDATA['.length);
-			index = end < 0 ? content.length : end + 3;
+		const open = content.indexOf('<', index);
+		if (open < 0) return false;
+		if (content.startsWith('<![CDATA[', open)) {
+			const end = content.indexOf(']]>', open + 9);
+			if (end < 0) return false;
+			index = end + 3;
 			continue;
 		}
-		if (content.startsWith('<!--', index)) {
-			const end = content.indexOf('-->', index + '<!--'.length);
-			index = end < 0 ? content.length : end + 3;
+		if (content.startsWith('<!--', open)) {
+			const end = content.indexOf('-->', open + 4);
+			if (end < 0) return false;
+			index = end + 3;
 			continue;
 		}
-		if (content.startsWith('<?', index)) {
-			const end = content.indexOf('?>', index + 2);
-			index = end < 0 ? content.length : end + 2;
+		if (content.startsWith('<?', open)) {
+			const end = content.indexOf('?>', open + 2);
+			if (end < 0) return false;
+			index = end + 2;
 			continue;
 		}
-		if (content.startsWith('<!', index)) {
-			let nameStart = index + 2;
-			while (/\s/u.test(content[nameStart] ?? '')) nameStart += 1;
-			const declaration = content.slice(nameStart, nameStart + 8).toUpperCase();
-			if (declaration.startsWith('DOCTYPE') || declaration.startsWith('ENTITY')) return true;
+		if (content.startsWith('<!', open)) {
+			let s = open + 2;
+			while (s < content.length && content.charCodeAt(s) <= 32) s += 1;
+			const decl = content.slice(s, s + 8).toUpperCase();
+			if (decl.startsWith('DOCTYPE') || decl.startsWith('ENTITY')) return true;
 		}
-		index += 1;
+		index = skipXmlTag(content, open + 1);
 	}
 	return false;
 }
 
-function escapeHtmlText(value: string): string {
-	return value
-		.replace(/&/gu, '&amp;')
-		.replace(/</gu, '&lt;')
-		.replace(/>/gu, '&gt;');
+function skipXmlTag(content: string, start: number): number {
+	let quote = 0;
+	for (let i = start; i < content.length; i += 1) {
+		const ch = content.charCodeAt(i);
+		if (quote !== 0) { if (ch === quote) quote = 0; }
+		else if (ch === 34 || ch === 39) quote = ch;
+		else if (ch === 62) return i + 1;
+	}
+	return content.length;
 }
 
-function records(value: unknown): XmlRecord[] {
-	return asArray(value).map(asRecord).filter((record) => Object.keys(record).length > 0);
-}
-
-function asArray(value: unknown): unknown[] {
-	if (value === undefined || value === null) return [];
-	return Array.isArray(value) ? value : [value];
-}
-
-function asRecord(value: unknown): XmlRecord {
-	return typeof value === 'object' && value !== null && !Array.isArray(value)
-		? value as XmlRecord
-		: {};
-}
+function records(v: unknown): XmlRecord[] { return asArray(v).map(asRecord).filter((r) => Object.keys(r).length > 0); }
+function asArray(v: unknown): unknown[] { return v === undefined || v === null ? [] : Array.isArray(v) ? v : [v]; }
+function asRecord(v: unknown): XmlRecord { return isRecord(v) ? v : {}; }

@@ -1,126 +1,64 @@
 import type { TwitterApiIoUserAdapterConfig } from '../config';
-import type {
-	IngestionBatch,
-	SourceAdapter,
-	SourceAdapterContext,
-	SourceDefinition,
-} from '../domain/ingestion';
-import type {
-	TwitterApiIoCheckpoint,
-	TwitterApiIoCheckpointProgress,
-	TwitterApiIoCheckpointStore,
-} from './twitter-api-checkpoint';
-import { fetchTwitterApiIoBatch, type TwitterApiIoBatch } from './twitterapi-io';
+import type { IngestionBatch, SourceAdapter, SourceAdapterContext, SourceDefinition } from '../domain/ingestion';
+import { assertHttpUrl } from '../utils/http-url';
+import { boundedInteger, isRecord, requiredString } from '../utils/text';
+import type { TwitterApiIoCheckpointStore } from './twitter-api-checkpoint';
+import { fetchTwitterApiIoBatch, nextCursorCheckpointProgress } from './twitterapi-io';
 
 export const TWITTER_API_IO_USER_ADAPTER_KEY = 'twitterapi-io.user-timeline';
 const TWITTER_API_IO_TWEET_READ_USD_MICROS = 150;
 
 export class TwitterApiIoUserSourceAdapter implements SourceAdapter<TwitterApiIoUserAdapterConfig> {
 	readonly key = TWITTER_API_IO_USER_ADAPTER_KEY;
-
 	constructor(
 		private readonly checkpoints: TwitterApiIoCheckpointStore,
 		private readonly fetchBatch: typeof fetchTwitterApiIoBatch = fetchTwitterApiIoBatch,
 	) {}
 
-	decodeConfig(config: unknown): TwitterApiIoUserAdapterConfig {
-		return decodeTwitterApiIoUserAdapterConfig(config);
-	}
+	decodeConfig(config: unknown): TwitterApiIoUserAdapterConfig { return decodeTwitterApiIoUserAdapterConfig(config); }
 
-	async load(
-		source: SourceDefinition<TwitterApiIoUserAdapterConfig>,
-		context: SourceAdapterContext,
-	): Promise<IngestionBatch> {
+	async load(source: SourceDefinition<TwitterApiIoUserAdapterConfig>, context: SourceAdapterContext): Promise<IngestionBatch> {
 		const checkpointKey = twitterApiStateKey(source.config);
 		const checkpoint = await this.checkpoints.getOrCreate({
-			identityNamespace: source.identityNamespace,
-			checkpointKey,
-			fallbackInitializedAt: source.config.initializationAt
-				?? Math.max(0, context.scheduledAt - source.pollEveryMinutes * 60),
-			overlapSeconds: 60,
-			bootstrapUserName: source.config.bootstrapUserName ?? null,
+			identityNamespace: source.identityNamespace, checkpointKey,
+			fallbackInitializedAt: source.config.initializationAt ?? Math.max(0, context.scheduledAt - source.pollEveryMinutes * 60),
+			overlapSeconds: 60, bootstrapUserName: source.config.bootstrapUserName ?? null,
 		});
-
 		const apiBatch = await this.fetchBatch(source.config, context.options, {
-			cursor: checkpoint.nextCursor,
-			minimumPublishedAt: checkpoint.initializedAt,
-			stopAtExternalId: checkpoint.highWaterExternalId,
+			cursor: checkpoint.nextCursor, minimumPublishedAt: checkpoint.initializedAt, stopAtExternalId: checkpoint.highWaterExternalId,
 		});
-		const progress = nextApiProgress(checkpoint, apiBatch);
+		const progress = nextCursorCheckpointProgress(checkpoint, apiBatch, 'TwitterAPI.io');
 
 		return {
-			items: eligibleItems(apiBatch.items, checkpoint),
+			items: apiBatch.items.filter((item) => item.publishedAt !== null && item.publishedAt >= checkpoint.initializedAt),
 			itemLimit: context.options.maxItemsPerSource,
-			checkpoint: {
-				commit: (updatedAt) => this.checkpoints.commit(
-					source.identityNamespace,
-					checkpointKey,
-					checkpoint,
-					progress,
-					updatedAt,
-				),
-			},
+			checkpoint: { commit: (updatedAt) => this.checkpoints.commit(source.identityNamespace, checkpointKey, checkpoint, progress, updatedAt) },
 			telemetry: {
-				provider: 'twitterapi-io',
-				paginationComplete: apiBatch.completed,
-				paginationStopReason: apiBatch.stopReason,
+				provider: 'twitterapi-io', paginationComplete: apiBatch.completed, paginationStopReason: apiBatch.stopReason,
 				...(apiBatch.requestCount !== undefined ? {
-					usage: [{
-						operationKey: 'tweet.timeline.read',
-						providerKey: 'twitterapi_io',
-						requestCount: apiBatch.requestCount,
-						resourceCount: apiBatch.resourceCount ?? 0,
-						billableUnitCount: apiBatch.billableUnitCount ?? 0,
-						unitPriceUsdMicros: TWITTER_API_IO_TWEET_READ_USD_MICROS,
-					}],
+					usage: [{ operationKey: 'tweet.timeline.read', providerKey: 'twitterapi_io', requestCount: apiBatch.requestCount, resourceCount: apiBatch.resourceCount ?? 0, billableUnitCount: apiBatch.billableUnitCount ?? 0, unitPriceUsdMicros: TWITTER_API_IO_TWEET_READ_USD_MICROS }],
 				} : {}),
-				...(checkpoint.lastSuccessfulPollAt === null
-					? {
-						initialization: {
-							historyBoundaryAt: checkpoint.initializedAt,
-							bootstrapHighWater: checkpoint.highWaterExternalId,
-						},
-					}
-					: {}),
+				...(checkpoint.lastSuccessfulPollAt === null ? { initialization: { historyBoundaryAt: checkpoint.initializedAt, bootstrapHighWater: checkpoint.highWaterExternalId } } : {}),
 			},
 		};
 	}
 }
 
-export function decodeTwitterApiIoUserAdapterConfig(
-	config: unknown,
-): TwitterApiIoUserAdapterConfig {
+export function decodeTwitterApiIoUserAdapterConfig(config: unknown): TwitterApiIoUserAdapterConfig {
 	if (!isRecord(config)) throw new Error('TwitterAPI.io adapter config must be an object');
-	const endpoint = requiredString(config.endpoint, 'endpoint');
+	const endpoint = requiredString(config.endpoint, 'endpoint', 'TwitterAPI.io adapter');
 	assertHttpUrl(endpoint, 'TwitterAPI.io adapter endpoint');
-	const apiKey = requiredString(config.apiKey, 'apiKey');
-	const userId = nullableString(config.userId, 'userId');
-	const userName = nullableString(config.userName, 'userName');
-	if (!userId && !userName) {
-		throw new Error('TwitterAPI.io adapter requires userId or userName');
-	}
-	if (typeof config.includeReplies !== 'boolean') {
-		throw new Error('TwitterAPI.io adapter includeReplies must be boolean');
-	}
-	if (
-		typeof config.maxPages !== 'number'
-		|| !Number.isInteger(config.maxPages)
-		|| config.maxPages < 1
-		|| config.maxPages > 5
-	) {
-		throw new Error('TwitterAPI.io adapter maxPages must be an integer from 1 to 5');
-	}
-
+	const apiKey = requiredString(config.apiKey, 'apiKey', 'TwitterAPI.io adapter');
+	const userId = config.userId === null ? null : requiredString(config.userId, 'userId', 'TwitterAPI.io adapter');
+	const userName = config.userName === null ? null : requiredString(config.userName, 'userName', 'TwitterAPI.io adapter');
+	if (!userId && !userName) throw new Error('TwitterAPI.io adapter requires userId or userName');
+	if (typeof config.includeReplies !== 'boolean') throw new Error('TwitterAPI.io adapter includeReplies must be boolean');
 	return {
-		endpoint,
-		apiKey,
-		userId,
-		userName,
-		includeReplies: config.includeReplies,
-		maxPages: config.maxPages,
-		providerStateKey: optionalString(config.providerStateKey, 'providerStateKey'),
-		initializationAt: optionalNonNegativeInteger(config.initializationAt, 'initializationAt'),
-		bootstrapUserName: optionalString(config.bootstrapUserName, 'bootstrapUserName'),
+		endpoint, apiKey, userId, userName, includeReplies: config.includeReplies,
+		maxPages: boundedInteger(config.maxPages, 'maxPages', 1, 5, 'TwitterAPI.io adapter'),
+		providerStateKey: config.providerStateKey === undefined ? undefined : requiredString(config.providerStateKey, 'providerStateKey', 'TwitterAPI.io adapter'),
+		initializationAt: config.initializationAt === undefined ? undefined : boundedInteger(config.initializationAt, 'initializationAt', 0, Number.MAX_SAFE_INTEGER, 'TwitterAPI.io adapter'),
+		bootstrapUserName: config.bootstrapUserName === undefined ? undefined : requiredString(config.bootstrapUserName, 'bootstrapUserName', 'TwitterAPI.io adapter'),
 	};
 }
 
@@ -129,79 +67,4 @@ export function twitterApiStateKey(source: TwitterApiIoUserAdapterConfig): strin
 	if (source.userId) return `twitterapi-io:user-id:${source.userId}`;
 	if (source.userName) return `twitterapi-io:user-name:${source.userName.toLowerCase()}`;
 	throw new Error('TwitterAPI.io source requires userId or userName');
-}
-
-function eligibleItems<T extends { publishedAt: number | null }>(
-	items: T[],
-	checkpoint: TwitterApiIoCheckpoint,
-): T[] {
-	return items.filter((item) => (
-		item.publishedAt !== null
-		&& item.publishedAt >= checkpoint.initializedAt
-	));
-}
-
-function nextApiProgress(
-	state: TwitterApiIoCheckpoint,
-	batch: TwitterApiIoBatch,
-): TwitterApiIoCheckpointProgress {
-	const pendingHighWater = state.pendingHighWaterExternalId
-		?? batch.newestExternalId
-		?? state.highWaterExternalId;
-
-	if (!batch.completed) {
-		if (!batch.nextCursor || !pendingHighWater) {
-			throw new Error('TwitterAPI.io pagination cannot continue without a cursor and high-water');
-		}
-		return {
-			highWaterExternalId: state.highWaterExternalId,
-			nextCursor: batch.nextCursor,
-			pendingHighWaterExternalId: pendingHighWater,
-		};
-	}
-
-	return {
-		highWaterExternalId: pendingHighWater,
-		nextCursor: null,
-		pendingHighWaterExternalId: null,
-	};
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function requiredString(value: unknown, name: string): string {
-	if (typeof value !== 'string' || !value.trim()) {
-		throw new Error(`TwitterAPI.io adapter ${name} must not be empty`);
-	}
-	return value.trim();
-}
-
-function nullableString(value: unknown, name: string): string | null {
-	if (value === null) return null;
-	return requiredString(value, name);
-}
-
-function optionalString(value: unknown, name: string): string | undefined {
-	if (value === undefined) return undefined;
-	return requiredString(value, name);
-}
-
-function optionalNonNegativeInteger(value: unknown, name: string): number | undefined {
-	if (value === undefined) return undefined;
-	if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
-		throw new Error(`TwitterAPI.io adapter ${name} must be a non-negative integer`);
-	}
-	return value;
-}
-
-function assertHttpUrl(value: string, name: string): void {
-	try {
-		const url = new URL(value);
-		if (url.protocol === 'http:' || url.protocol === 'https:') return;
-	} catch {
-		// Use the same sanitized validation error for malformed and unsupported URLs.
-	}
-	throw new Error(`${name} must be an HTTP(S) URL`);
 }

@@ -1,3 +1,17 @@
+export type ParserName = 'it-home' | 'twitter';
+
+export interface ParsedFeedItem {
+	guid: string;
+	title: string;
+	description: string;
+	formattedDescription?: string;
+	link: string;
+	pubDate: string | null;
+	author?: string;
+	image?: string | null;
+	imageCandidates?: string[];
+}
+
 export interface CanonicalItem {
 	externalId: string;
 	identityAliases?: string[];
@@ -10,17 +24,8 @@ export interface CanonicalItem {
 	metadata?: Record<string, unknown>;
 }
 
-export interface SourceRouteFilter {
-	includeKeywords?: string[];
-	excludeKeywords?: string[];
-	excludeRetweets?: boolean;
-}
-
-export interface SourceRouteDefinition {
-	destinationKey: string;
-	filter?: SourceRouteFilter;
-	destinationConfigured?: boolean;
-}
+export interface SourceRouteFilter { includeKeywords?: string[]; excludeKeywords?: string[]; excludeRetweets?: boolean; }
+export interface SourceRouteDefinition { destinationKey: string; filter?: SourceRouteFilter; destinationConfigured?: boolean; }
 
 export interface SourceDefinition<TConfig = unknown> {
 	sourceId: string;
@@ -38,12 +43,9 @@ export interface SourceCatalog {
 	list(): Promise<SourceDefinition[]>;
 }
 
-export interface IngestionJob {
-	version: 1;
-	sourceId: string;
-	queueToken: string;
-	scheduledAt: number;
-}
+export interface IngestionJob { version: 1; sourceId: string; queueToken: string; scheduledAt: number; }
+export interface SourceAdapterContext { options: IngestionOptions; runId: string; scheduledAt: number; }
+export interface IngestionCheckpointCommit { commit(updatedAt: number): Promise<void>; }
 
 export interface IngestionOptions {
 	feedTimeoutMs: number;
@@ -51,20 +53,6 @@ export interface IngestionOptions {
 	maxCandidatesPerSource: number;
 	maxIdentityAliasesPerSource: number;
 	maxItemsPerSource: number;
-}
-
-export interface SourceAdapterContext {
-	options: IngestionOptions;
-	runId: string;
-	scheduledAt: number;
-}
-
-export interface IngestionTelemetry {
-	provider: string;
-	paginationComplete?: boolean;
-	paginationStopReason?: string;
-	initialization?: Record<string, unknown>;
-	usage?: ProviderUsage[];
 }
 
 export interface ProviderUsage {
@@ -76,15 +64,17 @@ export interface ProviderUsage {
 	unitPriceUsdMicros: number;
 }
 
-export interface IngestionCheckpointCommit {
-	commit(updatedAt: number): Promise<void>;
+export interface IngestionTelemetry {
+	provider: string;
+	paginationComplete?: boolean;
+	paginationStopReason?: string;
+	initialization?: Record<string, unknown>;
+	usage?: ProviderUsage[];
 }
 
 export interface IngestionBatch {
 	items: CanonicalItem[];
-	/** Maximum unseen items to persist in this run. */
 	itemLimit: number;
-	/** Committed only after every unseen item in this batch has been persisted. */
 	checkpoint: IngestionCheckpointCommit | null;
 	telemetry: IngestionTelemetry;
 }
@@ -92,8 +82,33 @@ export interface IngestionBatch {
 export interface SourceAdapter<TConfig = unknown> {
 	readonly key: string;
 	decodeConfig(config: unknown): TConfig;
-	load(
-		source: SourceDefinition<TConfig>,
-		context: SourceAdapterContext,
-	): Promise<IngestionBatch>;
+	load(source: SourceDefinition<TConfig>, context: SourceAdapterContext): Promise<IngestionBatch>;
+}
+
+export class SourceHttpError extends Error {
+	constructor(message: string, readonly status: number, readonly retryAfterSeconds: number | null) {
+		super(message);
+		this.name = 'SourceHttpError';
+	}
+}
+
+export function parseRetryAfter(value: string | null, now = Date.now()): number | null {
+	if (!value) return null;
+	const seconds = Number(value);
+	if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds);
+	const retryAt = Date.parse(value);
+	return Number.isFinite(retryAt) ? Math.max(0, Math.ceil((retryAt - now) / 1_000)) : null;
+}
+
+export class SourceIngestionLimitError extends Error {
+	constructor(readonly code: 'SOURCE_CANDIDATE_LIMIT_EXCEEDED' | 'SOURCE_IDENTITY_ALIAS_LIMIT_EXCEEDED', message: string) {
+		super(message);
+		this.name = 'SourceIngestionLimitError';
+	}
+	static candidates(sourceId: string, count: number, limit: number): SourceIngestionLimitError {
+		return new SourceIngestionLimitError('SOURCE_CANDIDATE_LIMIT_EXCEEDED', `Source ${sourceId} returned ${count} candidates; limit is ${limit}`);
+	}
+	static aliases(sourceId: string, count: number, limit: number): SourceIngestionLimitError {
+		return new SourceIngestionLimitError('SOURCE_IDENTITY_ALIAS_LIMIT_EXCEEDED', `Source ${sourceId} returned ${count} identity aliases; limit is ${limit}`);
+	}
 }

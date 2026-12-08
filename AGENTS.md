@@ -17,7 +17,7 @@ Repository guidance for Telegram Hub, a TypeScript ES module Worker on Cloudflar
 | Runtime | `src/worker.ts`: scheduled/queue handlers and GET `/health`, `/health/ready`. Keep its sole default export; ordinary helper exports break this entry module in workerd. |
 | Scheduling | `src/scheduling.ts`, `src/config.ts`, `wrangler.jsonc`: exact Cron expressions, stage cadence, queue names, bindings and limits. Keep these aligned. |
 | Ingestion | `src/ingestion/`: D1-backed catalog, adapter registry, RSS/Nitter/TwitterAPI.io/X adapters, queue dispatch and consumption. `ingestion-service.ts` persists canonical items and commits checkpoints; it does not send Telegram messages. |
-| Persistence | `src/persistence/delivery-repository.ts` (composing `content-repository.ts` and `checkpoint-repository.ts`): content, identities, deliveries and checkpoints. `source-runtime-state-repository.ts`: source queue claims, execution leases, adaptive polling and recovery. |
+| Persistence | `src/persistence/delivery-repository.ts`: content, identities, deliveries and checkpoints. `source-runtime-state-repository.ts`: source queue claims, execution leases, adaptive polling and recovery. |
 | Delivery | `src/delivery/`: dispatch IDs, lease deliveries, format/revalidate Telegram HTML and send messages. Feed interpretation belongs in `src/parsers/`. |
 | Storage and health | `migrations/`: schema history. `src/maintenance/cleanup.ts`: content compaction/recovery. `src/health/readiness.ts`: source readiness. |
 | Verification | `test/`, `vitest.config.ts`, `scripts/smoke-health.node.mjs`; CI and deployment order live in `.github/workflows/deploy.yml`. |

@@ -20,6 +20,7 @@ export interface SourceRuntimeState {
 	leaseToken: string | null;
 	leaseExpiresAt: number | null;
 	consecutiveFailures: number;
+	idleCount: number;
 	lastAttemptAt: number | null;
 	lastSuccessAt: number | null;
 	lastErrorCode: string | null;
@@ -47,12 +48,14 @@ interface RuntimeRow {
 	identity_namespace: string;
 	destination_key: string;
 	poll_every_seconds: number;
+	max_poll_every_seconds: number;
 	state: 'idle' | 'queued' | 'running' | 'blocked' | 'dead';
 	next_run_at: number;
 	claim_token: string | null;
 	claimed_at: number | null;
 	claim_expires_at: number | null;
 	failure_count: number;
+	idle_count: number;
 	last_attempt_at: number | null;
 	last_success_at: number | null;
 	last_error_code: string | null;
@@ -430,9 +433,13 @@ export class SourceRuntimeStateRepository {
 		`).all<RuntimeRow>();
 
 		return result.results.flatMap((row) => {
+			const effectivePollSeconds = Math.max(
+				row.poll_every_seconds,
+				row.max_poll_every_seconds,
+			);
 			const staleAfterSeconds = Math.max(
 				minimumStaleSeconds,
-				row.poll_every_seconds * pollMultiplier,
+				effectivePollSeconds * pollMultiplier,
 			);
 			const status = runtimeStatus(row);
 			const reason = readinessReason(status, row, now, staleAfterSeconds);
@@ -469,16 +476,32 @@ export class SourceRuntimeStateRepository {
 		leaseToken: string,
 		nextRunAt: number,
 		now: number,
+		options?: {
+			hadActivity?: boolean;
+			basePollSeconds?: number;
+			maxPollSeconds?: number;
+		},
 	): Promise<boolean> {
+		const hadActivity = options?.hadActivity ?? true;
+		const basePollSeconds = options?.basePollSeconds ?? Math.max(1, nextRunAt - now);
+		const maxPollSeconds = Math.max(
+			basePollSeconds,
+			options?.maxPollSeconds ?? basePollSeconds,
+		);
+		const adaptive = !hadActivity && maxPollSeconds > basePollSeconds;
 		const result = await this.db.prepare(`
 			UPDATE source_connector_state
 			SET
 				state = 'idle',
-				next_run_at = ?,
+				next_run_at = CASE
+					WHEN ? = 0 OR idle_count < 2 THEN ?
+					ELSE ? + MIN(?, ? * (1 << MIN(10, idle_count - 1)))
+				END,
 				claim_token = NULL,
 				claimed_at = NULL,
 				claim_expires_at = NULL,
 				failure_count = 0,
+				idle_count = CASE WHEN ? = 1 THEN 0 ELSE idle_count + 1 END,
 				last_success_at = ?,
 				last_error_code = NULL,
 				last_error = NULL,
@@ -487,7 +510,18 @@ export class SourceRuntimeStateRepository {
 				SELECT id FROM source_connectors WHERE connector_key = ?
 			)
 				AND state = 'running' AND claim_token = ?
-		`).bind(nextRunAt, now, now, sourceId, leaseToken).run();
+		`).bind(
+			adaptive ? 1 : 0,
+			nextRunAt,
+			now,
+			maxPollSeconds,
+			basePollSeconds,
+			hadActivity ? 1 : 0,
+			now,
+			now,
+			sourceId,
+			leaseToken,
+		).run();
 		return (result.meta.changes ?? 0) === 1;
 	}
 
@@ -516,12 +550,18 @@ function runtimeSelect(): string {
 				LIMIT 1
 			) AS destination_key,
 			connectors.poll_interval_seconds AS poll_every_seconds,
+			COALESCE(
+				CAST(json_extract(connectors.config_json, '$.maxPollIntervalSeconds') AS INTEGER),
+				CAST(json_extract(connectors.config_json, '$.max_poll_interval_seconds') AS INTEGER),
+				connectors.poll_interval_seconds
+			) AS max_poll_every_seconds,
 			state.state,
 			state.next_run_at,
 			state.claim_token,
 			state.claimed_at,
 			state.claim_expires_at,
 			state.failure_count,
+			state.idle_count,
 			state.last_attempt_at,
 			state.last_success_at,
 			state.last_error_code,
@@ -575,6 +615,7 @@ function mapState(row: RuntimeRow): SourceRuntimeState {
 		leaseToken: running ? row.claim_token : null,
 		leaseExpiresAt: running ? row.claim_expires_at : null,
 		consecutiveFailures: row.failure_count,
+		idleCount: row.idle_count,
 		lastAttemptAt: row.last_attempt_at,
 		lastSuccessAt: row.last_success_at,
 		lastErrorCode: row.last_error_code,

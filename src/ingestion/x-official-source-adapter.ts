@@ -92,6 +92,7 @@ export class XOfficialUserSourceAdapter implements SourceAdapter<XOfficialUserAd
 
 		const apiBatch = await this.fetchBatch(source.config, userId, context.options, {
 			cursor: checkpoint.nextCursor,
+			minimumPublishedAt: checkpoint.initializedAt,
 			sinceExternalId: checkpoint.highWaterExternalId,
 		});
 		usage.push({
@@ -175,24 +176,34 @@ export async function fetchXOfficialBatch(
 	source: XOfficialUserAdapterConfig,
 	userId: string,
 	options: IngestionOptions,
-	request: { cursor: string | null; sinceExternalId: string | null },
+	request: {
+		cursor: string | null;
+		minimumPublishedAt?: number;
+		sinceExternalId: string | null;
+	},
 ): Promise<XOfficialBatch> {
 	const items: CanonicalItem[] = [];
 	const media = new Map<string, string>();
 	const sinceId = twitterStatusId(request.sinceExternalId);
+	const startTime = !sinceId && (request.minimumPublishedAt ?? 0) > 0
+		? new Date(request.minimumPublishedAt! * 1_000).toISOString()
+		: null;
 	let cursor = request.cursor;
 	let newestExternalId: string | null = null;
 	let requestCount = 0;
 	let resourceCount = 0;
 
 	for (let pageNumber = 0; pageNumber < source.maxPages; pageNumber += 1) {
+		const remainingBudget = Math.max(0, options.maxItemsPerSource - items.length);
+		const pageMaxResults = Math.min(100, Math.max(5, remainingBudget || options.maxItemsPerSource));
 		const url = xApiUrl(source.endpoint, `users/${encodeURIComponent(userId)}/tweets`);
-		url.searchParams.set('max_results', '100');
+		url.searchParams.set('max_results', String(pageMaxResults));
 		url.searchParams.set('tweet.fields', 'attachments,created_at,note_tweet');
 		url.searchParams.set('expansions', 'attachments.media_keys');
 		url.searchParams.set('media.fields', 'media_key,preview_image_url,type,url');
 		if (!source.includeReplies) url.searchParams.set('exclude', 'replies');
 		if (sinceId) url.searchParams.set('since_id', sinceId);
+		else if (startTime) url.searchParams.set('start_time', startTime);
 		if (cursor) url.searchParams.set('pagination_token', cursor);
 
 		const payload = await fetchXJson(url, source.bearerToken, options);
@@ -224,6 +235,18 @@ export async function fetchXOfficialBatch(
 		}
 		if (nextToken === cursor) throw new Error('X timeline returned a repeated pagination token');
 		cursor = nextToken;
+
+		if (items.length >= options.maxItemsPerSource) {
+			return {
+				completed: false,
+				items,
+				newestExternalId,
+				nextCursor: cursor,
+				requestCount,
+				resourceCount,
+				stopReason: 'page-budget',
+			};
+		}
 	}
 
 	return {

@@ -3,14 +3,21 @@ import type {
 	IngestionBatch,
 	IngestionOptions,
 	SourceDefinition,
+	SourceRouteDefinition,
+	SourceRouteFilter,
 } from '../domain/ingestion';
-import type { IngestionRepository } from '../persistence/ingestion-repository';
+import type {
+	IngestionRepository,
+	ResolvedItemCandidate,
+} from '../persistence/ingestion-repository';
 import { SourceAdapterRegistry } from './source-adapter-registry';
 import { SourceIngestionLimitError } from './source-ingestion-limit-error';
 
 export interface SourceIngestionResult {
 	discovered: number;
 	routedExisting: number;
+	deliveriesCreated: number;
+	paginationComplete?: boolean;
 }
 
 export class IngestionService {
@@ -77,15 +84,32 @@ export class IngestionService {
 				return resolved ? [resolved] : [];
 			});
 
-			await this.repository.upsertItems(
+			const routes = effectiveRoutes(source);
+			const newRouteTargets = routes.map((route) => ({
+				destinationKey: route.destinationKey,
+				items: route.filter
+					? items.filter((item) => matchesRouteFilter(item, route.filter!))
+					: items,
+			}));
+			const knownByExternalId = new Map(knownItems.map((item) => [item.externalId, item]));
+			const existingRouteTargets = routes.map((route) => ({
+				destinationKey: route.destinationKey,
+				candidates: route.filter
+					? resolvedDeliveryCandidates.filter((candidate) => (
+						matchesKnownCandidateFilter(candidate, knownByExternalId, route.filter!)
+					))
+					: resolvedDeliveryCandidates,
+			}));
+
+			const newDeliveries = await this.repository.upsertItems(
 				source.identityNamespace,
-				source.destinationKey,
+				newRouteTargets,
 				items,
 				scheduledAt,
 				source.sourceId,
 			);
 			const routedExisting = await this.repository.observeAndEnsureDeliveries(
-				source.destinationKey,
+				existingRouteTargets,
 				resolvedDeliveryCandidates,
 				scheduledAt,
 				source.sourceId,
@@ -111,6 +135,7 @@ export class IngestionService {
 					adapterKey: source.adapterKey,
 					provider: batch.telemetry.provider,
 					discovered: items.length,
+					deliveriesCreated: newDeliveries + routedExisting,
 					remainingUnseen,
 					routedExisting,
 					checkpointCommitted,
@@ -139,6 +164,8 @@ export class IngestionService {
 			return {
 				discovered: items.length,
 				routedExisting,
+				deliveriesCreated: newDeliveries + routedExisting,
+				paginationComplete: batch.telemetry.paginationComplete,
 			};
 		} catch (error) {
 			console.error({
@@ -153,6 +180,49 @@ export class IngestionService {
 			throw error;
 		}
 	}
+}
+
+function effectiveRoutes(source: SourceDefinition): SourceRouteDefinition[] {
+	return source.routes && source.routes.length > 0
+		? source.routes
+		: [{ destinationKey: source.destinationKey }];
+}
+
+function matchesKnownCandidateFilter(
+	candidate: ResolvedItemCandidate,
+	knownByExternalId: ReadonlyMap<string, CanonicalItem>,
+	filter: SourceRouteFilter,
+): boolean {
+	const item = knownByExternalId.get(candidate.externalId);
+	return item ? matchesRouteFilter(item, filter) : true;
+}
+
+export function matchesRouteFilter(item: CanonicalItem, filter: SourceRouteFilter): boolean {
+	if (filter.excludeRetweets && isRetweetItem(item)) {
+		return false;
+	}
+	const haystack = [item.title, item.description, item.author]
+		.filter((part): part is string => typeof part === 'string' && part.length > 0)
+		.join('\n')
+		.toLowerCase();
+
+	if (filter.excludeKeywords && filter.excludeKeywords.length > 0) {
+		if (filter.excludeKeywords.some((keyword) => haystack.includes(keyword.toLowerCase()))) {
+			return false;
+		}
+	}
+	if (filter.includeKeywords && filter.includeKeywords.length > 0) {
+		if (!filter.includeKeywords.some((keyword) => haystack.includes(keyword.toLowerCase()))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function isRetweetItem(item: CanonicalItem): boolean {
+	if (item.metadata?.isRetweet === true) return true;
+	const title = (item.title ?? '').trim();
+	return /^RT @[^:]+:/u.test(title);
 }
 
 function validateBatch(

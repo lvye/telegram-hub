@@ -1,13 +1,14 @@
 import { normalizeDestinationKey, type AppConfig } from '../config';
 import type { SourceDefinition } from '../domain/ingestion';
 import type { IngestionRepository } from '../persistence/ingestion-repository';
-import { D1TwitterApiIoCheckpointStore } from '../persistence/source-checkpoint-store';
+import { D1SourceCheckpointStore } from '../persistence/source-checkpoint-store';
+import { NitterUserSourceAdapter } from './nitter-source-adapter';
+import { fetchNitterRssOverTls } from './nitter-tls-client';
 import { RssSourceAdapter } from './rss-source-adapter';
 import {
 	SourceAdapterRegistry,
 	validateSourceDefinition,
 } from './source-adapter-registry';
-import { NitterUserSourceAdapter } from './nitter-source-adapter';
 import { TwitterApiIoUserSourceAdapter } from './twitter-api-source-adapter';
 import { TwitterApiIoSearchSourceAdapter } from './twitterapi-io-search-source-adapter';
 import { XOfficialUserSourceAdapter } from './x-official-source-adapter';
@@ -34,10 +35,15 @@ export function validateRuntimeTopology(
 			throw new Error(`Duplicate source ${source.sourceId}`);
 		}
 		sourceIds.add(source.sourceId);
-		if (!destinationKeys.has(normalizeDestinationKey(source.destinationKey))) {
-			throw new Error(
-				`Unknown destination ${source.destinationKey} for source ${source.sourceId}`,
-			);
+		const routes = source.routes ?? [{ destinationKey: source.destinationKey }];
+		for (const route of routes) {
+			const configured = route.destinationConfigured
+				|| destinationKeys.has(normalizeDestinationKey(route.destinationKey));
+			if (!configured) {
+				throw new Error(
+					`Unknown destination ${route.destinationKey} for source ${source.sourceId}`,
+				);
+			}
 		}
 	}
 }
@@ -45,10 +51,10 @@ export function validateRuntimeTopology(
 export function defaultSourceAdapterRegistry(
 	repository: IngestionRepository,
 ): SourceAdapterRegistry {
-	const checkpoints = new D1TwitterApiIoCheckpointStore(repository);
+	const checkpoints = new D1SourceCheckpointStore(repository);
 	return new SourceAdapterRegistry()
 		.register(new RssSourceAdapter(repository))
-		.register(new NitterUserSourceAdapter(checkpoints))
+		.register(new NitterUserSourceAdapter(checkpoints, fetchNitterRssOverTls, repository))
 		.register(new TwitterApiIoUserSourceAdapter(checkpoints))
 		.register(new TwitterApiIoSearchSourceAdapter(checkpoints))
 		.register(new XOfficialUserSourceAdapter(checkpoints, checkpoints));

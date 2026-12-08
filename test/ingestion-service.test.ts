@@ -194,6 +194,52 @@ describe('IngestionService', () => {
 		expect(count).toEqual({ count: 0 });
 	});
 
+	it('fans out to multiple routes and applies per-route keyword and retweet filters', async () => {
+		const multiRouteSource: SourceDefinition = {
+			...SOURCE,
+			routes: [
+				{ destinationKey: 'telegram:IT_HOME' },
+				{
+					destinationKey: 'telegram:TWITTER',
+					filter: {
+						includeKeywords: ['AI'],
+						excludeKeywords: ['广告'],
+						excludeRetweets: true,
+					},
+				},
+			],
+		};
+		const service = serviceFor({
+			items: [
+				{ ...item('ai-news', 1), title: 'OpenAI 发布新一代 AI 模型' },
+				{ ...item('ai-ad', 2), title: 'AI 课程限时特惠广告' },
+				{ ...item('ai-rt', 3), title: 'RT @someone: AI news', metadata: { isRetweet: true } },
+				{ ...item('other-news', 4), title: '普通数码评测' },
+			],
+			itemLimit: 50,
+			checkpoint: null,
+			telemetry: { provider: 'fake' },
+		});
+
+		await expect(service.ingest(multiRouteSource, OPTIONS, NOW, 'run-fanout')).resolves.toMatchObject({
+			discovered: 4,
+			routedExisting: 0,
+			deliveriesCreated: 5,
+		});
+
+		const perDestination = await env.DB.prepare(`
+			SELECT destinations.destination_key, COUNT(*) AS count
+			FROM message_deliveries AS deliveries
+			JOIN destinations ON destinations.id = deliveries.destination_id
+			GROUP BY destinations.destination_key
+			ORDER BY destinations.destination_key
+		`).all<{ count: number; destination_key: string }>();
+		expect(perDestination.results).toEqual([
+			{ destination_key: 'telegram:it-home', count: 4 },
+			{ destination_key: 'telegram:twitter', count: 1 },
+		]);
+	});
+
 	function serviceFor(batch: IngestionBatch): IngestionService {
 		const adapter: SourceAdapter<Record<string, never>> = {
 			key: 'fake',

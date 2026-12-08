@@ -23,6 +23,8 @@ export interface DeliveryState {
 export interface DeliveryLease {
 	deliveryId: number;
 	destinationKey: string;
+	destinationConfigJson?: string | null;
+	destinationSecretRef?: string | null;
 	leaseToken: string;
 	attemptCount: number;
 	sourceKey: string;

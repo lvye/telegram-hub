@@ -66,7 +66,7 @@ async function readSocketResponse(
 	headers.set('host', url.hostname);
 	const requestLines = [
 		`GET ${url.pathname}${url.search} HTTP/1.1`,
-		...['host', 'accept', 'accept-language', 'accept-encoding', 'user-agent', 'connection']
+		...['host', 'accept', 'accept-language', 'accept-encoding', 'if-none-match', 'if-modified-since', 'user-agent', 'connection']
 			.flatMap((name) => {
 				const value = headers.get(name);
 				return value ? [`${httpHeaderName(name)}: ${value}`] : [];
@@ -120,6 +120,13 @@ export function decodeNitterHttpResponse(raw: Uint8Array, maxBodyBytes: number):
 	const contentEncoding = headers.get('content-encoding')?.toLowerCase();
 	if (contentEncoding && contentEncoding !== 'identity') {
 		throw new Error(`Nitter TLS response uses unsupported encoding ${contentEncoding}`);
+	}
+	if (status === 204 || status === 304) {
+		return new Response(null, {
+			status,
+			statusText: statusMatch[2] ?? '',
+			headers,
+		});
 	}
 
 	const encodedBody = raw.subarray(headerEnd + HEADER_END.byteLength);

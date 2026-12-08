@@ -1,16 +1,22 @@
-import type {
-	AppConfig,
-	NitterUserAdapterConfig,
-	RssSourceAdapterConfig,
-	TwitterApiIoSearchAdapterConfig,
-	TwitterApiIoUserAdapterConfig,
-	XOfficialUserAdapterConfig,
+import {
+	resolveDestinationConfig,
+	type AppConfig,
+	type NitterUserAdapterConfig,
+	type RssSourceAdapterConfig,
+	type TwitterApiIoSearchAdapterConfig,
+	type TwitterApiIoUserAdapterConfig,
+	type XOfficialUserAdapterConfig,
 } from '../config';
-import type { SourceCatalog, SourceDefinition } from '../domain/ingestion';
+import type {
+	SourceCatalog,
+	SourceDefinition,
+	SourceRouteDefinition,
+	SourceRouteFilter,
+} from '../domain/ingestion';
 import { NITTER_USER_ADAPTER_KEY } from './nitter-source-adapter';
 import { RSS_SOURCE_ADAPTER_KEY } from './rss-source-adapter';
-import { TWITTER_API_IO_SEARCH_ADAPTER_KEY } from './twitterapi-io-search-source-adapter';
 import { TWITTER_API_IO_USER_ADAPTER_KEY } from './twitter-api-source-adapter';
+import { TWITTER_API_IO_SEARCH_ADAPTER_KEY } from './twitterapi-io-search-source-adapter';
 import { X_OFFICIAL_USER_ADAPTER_KEY } from './x-official-source-adapter';
 
 interface ConnectorRow {
@@ -18,6 +24,9 @@ interface ConnectorRow {
 	adapter_key: string;
 	identity_namespace: string;
 	destination_key: string;
+	destination_config_json: string;
+	destination_secret_ref: string | null;
+	route_filter_json: string;
 	poll_interval_seconds: number;
 	provider_key: string;
 	config_json: string;
@@ -28,6 +37,7 @@ export class D1SourceCatalog implements SourceCatalog {
 	constructor(
 		private readonly db: D1Database,
 		private readonly config: AppConfig,
+		private readonly env: Partial<Record<string, unknown>> = {},
 	) {}
 
 	async get(sourceId: string): Promise<SourceDefinition | null> {
@@ -35,11 +45,8 @@ export class D1SourceCatalog implements SourceCatalog {
 				AND connectors.connector_key = ?
 			ORDER BY destinations.destination_key
 		`).bind(sourceId).all<ConnectorRow>();
-		if (result.results.length > 1) {
-			throw new Error(`Duplicate source ${sourceId}`);
-		}
-		const row = result.results[0];
-		return row ? this.sourceDefinition(row) : null;
+		if (result.results.length === 0) return null;
+		return this.sourceDefinition(result.results);
 	}
 
 	async list(): Promise<SourceDefinition[]> {
@@ -47,21 +54,48 @@ export class D1SourceCatalog implements SourceCatalog {
 			ORDER BY connectors.connector_key, destinations.destination_key
 		`).all<ConnectorRow>();
 
-		return result.results.map((row) => this.sourceDefinition(row));
+		const grouped = new Map<string, ConnectorRow[]>();
+		for (const row of result.results) {
+			const group = grouped.get(row.source_id) ?? [];
+			group.push(row);
+			grouped.set(row.source_id, group);
+		}
+		return [...grouped.values()].map((rows) => this.sourceDefinition(rows));
 	}
 
-	private sourceDefinition(row: ConnectorRow): SourceDefinition {
+	private sourceDefinition(rows: ConnectorRow[]): SourceDefinition {
+		const row = rows[0]!;
 		if (row.poll_interval_seconds % 60 !== 0) {
 			throw new Error(`Connector ${row.source_id} poll interval must use whole minutes`);
 		}
+		const stored = jsonObject(row.config_json, `connector ${row.source_id}`);
+		const maxPollEveryMinutes = parseMaxPollMinutes(
+			stored.maxPollIntervalSeconds ?? stored.max_poll_interval_seconds,
+			row.poll_interval_seconds,
+			row.source_id,
+		);
+		const routes: SourceRouteDefinition[] = rows.map((routeRow) => {
+			const filter = parseRouteFilter(routeRow.route_filter_json, row.source_id);
+			const destinationConfigured = resolveDestinationConfig(this.config, this.env, {
+				destinationKey: routeRow.destination_key,
+				configJson: routeRow.destination_config_json,
+				secretRef: routeRow.destination_secret_ref,
+			}) !== null;
+			return {
+				destinationKey: routeRow.destination_key,
+				...(filter ? { filter } : {}),
+				destinationConfigured,
+			};
+		});
 		const base = {
 			sourceId: row.source_id,
 			adapterKey: row.adapter_key,
 			identityNamespace: row.identity_namespace,
-			destinationKey: row.destination_key,
+			destinationKey: routes[0]!.destinationKey,
+			routes,
 			pollEveryMinutes: row.poll_interval_seconds / 60,
+			...(maxPollEveryMinutes !== null ? { maxPollEveryMinutes } : {}),
 		};
-		const stored = jsonObject(row.config_json, `connector ${row.source_id}`);
 
 		if (row.adapter_key === RSS_SOURCE_ADAPTER_KEY) {
 			return {
@@ -171,6 +205,9 @@ function sourceCatalogSelect(): string {
 			connectors.adapter_key,
 			sources.identity_namespace,
 			destinations.destination_key,
+			destinations.config_json AS destination_config_json,
+			destinations.secret_ref AS destination_secret_ref,
+			routes.filter_json AS route_filter_json,
 			connectors.poll_interval_seconds,
 			connectors.provider_key,
 			connectors.config_json,
@@ -186,6 +223,64 @@ function sourceCatalogSelect(): string {
 			AND routes.status = 'active'
 			AND destinations.status = 'active'
 	`;
+}
+
+function parseMaxPollMinutes(
+	value: unknown,
+	basePollSeconds: number,
+	sourceId: string,
+): number | null {
+	if (value === undefined || value === null) return null;
+	const seconds = requiredInteger(value, 'maxPollIntervalSeconds', sourceId);
+	if (seconds % 60 !== 0) {
+		throw new Error(`Connector ${sourceId} maxPollIntervalSeconds must use whole minutes`);
+	}
+	if (seconds < basePollSeconds) {
+		throw new Error(`Connector ${sourceId} maxPollIntervalSeconds must be >= poll_interval_seconds`);
+	}
+	return seconds / 60;
+}
+
+function parseRouteFilter(raw: string, sourceId: string): SourceRouteFilter | null {
+	const parsed = jsonObject(raw, `connector ${sourceId} route filter`);
+	const includeRaw = parsed.includeKeywords ?? parsed.include_keywords;
+	const excludeRaw = parsed.excludeKeywords ?? parsed.exclude_keywords;
+	const excludeRetweetsRaw = parsed.excludeRetweets ?? parsed.exclude_retweets;
+
+	const includeKeywords = includeRaw !== undefined
+		? optionalKeywordList(includeRaw, 'includeKeywords', sourceId)
+		: undefined;
+	const excludeKeywords = excludeRaw !== undefined
+		? optionalKeywordList(excludeRaw, 'excludeKeywords', sourceId)
+		: undefined;
+	let excludeRetweets: boolean | undefined;
+	if (excludeRetweetsRaw !== undefined) {
+		if (typeof excludeRetweetsRaw !== 'boolean') {
+			throw new Error(`Connector ${sourceId} route filter excludeRetweets must be boolean`);
+		}
+		excludeRetweets = excludeRetweetsRaw;
+	}
+
+	if (!includeKeywords && !excludeKeywords && excludeRetweets === undefined) {
+		return null;
+	}
+	return {
+		...(includeKeywords ? { includeKeywords } : {}),
+		...(excludeKeywords ? { excludeKeywords } : {}),
+		...(excludeRetweets !== undefined ? { excludeRetweets } : {}),
+	};
+}
+
+function optionalKeywordList(
+	value: unknown,
+	name: string,
+	sourceId: string,
+): string[] | undefined {
+	if (!Array.isArray(value)) {
+		throw new Error(`Connector ${sourceId} route filter ${name} must be a string array`);
+	}
+	const normalized = value.map((entry) => requiredString(entry, name, sourceId));
+	return normalized.length > 0 ? normalized : undefined;
 }
 
 function nitterFeedUrl(baseUrl: string, userName: string): string {

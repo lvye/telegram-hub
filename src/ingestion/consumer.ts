@@ -21,7 +21,11 @@ export async function consumeIngestionBatch(
 ): Promise<number> {
 	const deliveryRepository = new DeliveryRepository(env.DB);
 	const runtime = new SourceRuntimeStateRepository(env.DB);
-	const catalog = new D1SourceCatalog(env.DB, config);
+	const catalog = new D1SourceCatalog(
+		env.DB,
+		config,
+		env as unknown as Partial<Record<string, unknown>>,
+	);
 	const service = new IngestionService(
 		deliveryRepository,
 		defaultSourceAdapterRegistry(deliveryRepository),
@@ -66,15 +70,25 @@ export async function consumeIngestionBatch(
 				now,
 				job.queueToken,
 			);
+			const basePollSeconds = source.pollEveryMinutes * 60;
+			const maxPollSeconds = (source.maxPollEveryMinutes ?? source.pollEveryMinutes) * 60;
+			const hadActivity = result.discovered > 0
+				|| result.routedExisting > 0
+				|| result.paginationComplete === false;
 			const marked = await runtime.markSucceeded(
 				job.sourceId,
 				leaseToken,
-				now + source.pollEveryMinutes * 60,
+				now + basePollSeconds,
 				now,
+				{
+					hadActivity,
+					basePollSeconds,
+					maxPollSeconds,
+				},
 			);
 			if (!marked) throw new Error(`Lost source runtime lease for ${job.sourceId}`);
 
-			readyDeliveries += result.discovered + result.routedExisting;
+			readyDeliveries += result.deliveriesCreated;
 			if (result.discovered > 0) {
 				console.info({
 					event: 'source_job_succeeded',

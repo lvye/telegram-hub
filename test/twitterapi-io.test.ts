@@ -287,6 +287,70 @@ describe('TwitterAPI.io client', () => {
 			'TwitterAPI.io returned an application error: balance exhausted',
 		);
 	});
+
+	it('reports usage on user-timeline, extracts video thumbnails, and bounds photo page fetches', async () => {
+		vi.mocked(globalThis.fetch).mockImplementation(async (input) => {
+			const url = new URL(new Request(input).url);
+			if (url.hostname === 'api.twitterapi.io') {
+				return pageResponse({
+					tweets: [
+						{
+							...tweet('10'),
+							extendedEntities: {
+								media: [{
+									type: 'video',
+									url: 'https://t.co/vid',
+									preview_image_url: 'https://pbs.twimg.com/ext_tw_video_thumb/10/img/thumb.jpg',
+								}],
+							},
+						},
+						...Array.from({ length: 5 }, (_, index) => ({
+							...tweet(String(20 + index)),
+							entities: {
+								urls: [{
+									url: `https://t.co/p${index}`,
+									expanded_url: `https://x.com/OpenAI/status/${20 + index}/photo/1`,
+								}],
+							},
+						})),
+					],
+				});
+			}
+			return new Response('<html></html>', { status: 403 });
+		});
+
+		const checkpoints = {
+			getOrCreate: vi.fn(async () => ({
+				highWaterExternalId: null,
+				initializedAt: 0,
+				lastSuccessfulPollAt: null,
+				nextCursor: null,
+				pendingHighWaterExternalId: null,
+			})),
+			commit: vi.fn(async () => undefined),
+		};
+		const adapter = new TwitterApiIoUserSourceAdapter(checkpoints);
+		const batch = await adapter.load({
+			sourceId: 'twitterapi-io:openai',
+			adapterKey: adapter.key,
+			identityNamespace: 'twitter',
+			destinationKey: 'telegram:twitter',
+			pollEveryMinutes: 5,
+			config: adapter.decodeConfig(SOURCE),
+		}, { options: OPTIONS, runId: 'run-usage', scheduledAt: 1_782_500_000 });
+
+		expect(batch.items[0]?.imageUrl).toBe('https://pbs.twimg.com/ext_tw_video_thumb/10/img/thumb.jpg');
+		// 1 API request + at most 3 fallback photo page fetches (remaining 2 skipped).
+		expect(globalThis.fetch).toHaveBeenCalledTimes(4);
+		expect(batch.telemetry.usage).toEqual([{
+			operationKey: 'tweet.timeline.read',
+			providerKey: 'twitterapi_io',
+			requestCount: 1,
+			resourceCount: 6,
+			billableUnitCount: 6,
+			unitPriceUsdMicros: 150,
+		}]);
+	});
 });
 
 function fetchBatch(

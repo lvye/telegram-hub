@@ -1,16 +1,16 @@
 import type {
-	TwitterApiIoCheckpoint,
-	TwitterApiIoCheckpointProgress,
-	TwitterApiIoCheckpointRequest,
-	TwitterApiIoCheckpointStore,
+	SourceCursorCheckpoint,
+	SourceCursorCheckpointProgress,
+	SourceCursorCheckpointRequest,
+	SourceCursorCheckpointStore,
 	SourceProviderMetadataStore,
-} from '../ingestion/twitter-api-checkpoint';
+} from '../ingestion/source-cursor-checkpoint';
 import type { IngestionRepository } from './ingestion-repository';
 
-export class D1TwitterApiIoCheckpointStore implements TwitterApiIoCheckpointStore, SourceProviderMetadataStore {
+export class D1SourceCheckpointStore implements SourceCursorCheckpointStore, SourceProviderMetadataStore {
 	constructor(private readonly repository: IngestionRepository) {}
 
-	getOrCreate(request: TwitterApiIoCheckpointRequest): Promise<TwitterApiIoCheckpoint> {
+	getOrCreate(request: SourceCursorCheckpointRequest): Promise<SourceCursorCheckpoint> {
 		return this.repository.getOrCreateSourceProviderState(
 			request.identityNamespace,
 			request.checkpointKey,
@@ -23,8 +23,8 @@ export class D1TwitterApiIoCheckpointStore implements TwitterApiIoCheckpointStor
 	commit(
 		identityNamespace: string,
 		checkpointKey: string,
-		previous: TwitterApiIoCheckpoint,
-		progress: TwitterApiIoCheckpointProgress,
+		previous: SourceCursorCheckpoint,
+		progress: SourceCursorCheckpointProgress,
 		updatedAt: number,
 	): Promise<void> {
 		return this.repository.updateSourceIngestionProgress(
@@ -48,3 +48,5 @@ export class D1TwitterApiIoCheckpointStore implements TwitterApiIoCheckpointStor
 		return this.repository.mergeSourceProviderMetadata(sourceId, metadata, updatedAt);
 	}
 }
+
+export { D1SourceCheckpointStore as D1TwitterApiIoCheckpointStore };

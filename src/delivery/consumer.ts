@@ -1,4 +1,9 @@
-import { findDestination, type AppConfig } from '../config';
+import {
+	normalizeDestinationKey,
+	resolveDestinationConfig,
+	type AppConfig,
+	type DeliveryDestinationConfig,
+} from '../config';
 import type { DeliveryJob, DeliveryLease } from '../domain/delivery';
 import { DeliveryRepository } from '../persistence/delivery-repository';
 import { PermanentDeliveryError, RetryableDeliveryError } from './errors';
@@ -6,6 +11,11 @@ import { TelegramClient } from './telegram-client';
 import { formatTelegramMessage } from './telegram-formatter';
 
 const MAX_DELAY_SECONDS = 86_400;
+
+interface LeasedDeliveryMessage {
+	lease: DeliveryLease;
+	message: Message<DeliveryJob>;
+}
 
 export async function consumeDeliveryBatch(
 	batch: MessageBatch<DeliveryJob>,
@@ -17,10 +27,32 @@ export async function consumeDeliveryBatch(
 		requiredBinding(env.TELEGRAM_BOT_TOKEN, 'TELEGRAM_BOT_TOKEN'),
 		config.telegram.requestTimeoutMs,
 	);
+	const envRecord = env as unknown as Partial<Record<string, unknown>>;
 
-	for (const message of batch.messages) {
-		await consumeMessage(message, config, repository, telegram);
+	if (batch.messages.length <= 1) {
+		for (const message of batch.messages) {
+			await consumeSingleMessage(message, config, envRecord, repository, telegram);
+		}
+		return;
 	}
+
+	const byDestination = new Map<string, LeasedDeliveryMessage[]>();
+	for (const message of batch.messages) {
+		const leased = await acquireDeliveryMessage(message, config, repository);
+		if (!leased) continue;
+		const groupKey = normalizeDestinationKey(leased.lease.destinationKey);
+		const group = byDestination.get(groupKey) ?? [];
+		group.push(leased);
+		byDestination.set(groupKey, group);
+	}
+
+	// Preserve strict per-chat order and rate-limit safety while preventing a slow
+	// image fetch on one destination from head-of-line blocking other chats.
+	await Promise.all([...byDestination.values()].map(async (group) => {
+		for (const { lease, message } of group) {
+			await deliverLeasedMessage(message, lease, config, envRecord, repository, telegram);
+		}
+	}));
 }
 
 export async function consumeDeadLetterBatch(
@@ -72,16 +104,27 @@ export async function consumeDeadLetterBatch(
 	}
 }
 
-async function consumeMessage(
+async function consumeSingleMessage(
 	message: Message<DeliveryJob>,
 	config: AppConfig,
+	env: Partial<Record<string, unknown>>,
 	repository: DeliveryRepository,
 	telegram: TelegramClient,
 ): Promise<void> {
+	const leased = await acquireDeliveryMessage(message, config, repository);
+	if (!leased) return;
+	await deliverLeasedMessage(message, leased.lease, config, env, repository, telegram);
+}
+
+async function acquireDeliveryMessage(
+	message: Message<DeliveryJob>,
+	config: AppConfig,
+	repository: DeliveryRepository,
+): Promise<LeasedDeliveryMessage | null> {
 	if (!isDeliveryJob(message.body)) {
 		console.error({ event: 'invalid_delivery_job', queueMessageId: message.id });
 		message.ack();
-		return;
+		return null;
 	}
 
 	const now = currentUnixTime();
@@ -96,11 +139,22 @@ async function consumeMessage(
 
 	if (!lease) {
 		await handleUnavailableDelivery(message, config, repository, now);
-		return;
+		return null;
 	}
 
+	return { lease, message };
+}
+
+async function deliverLeasedMessage(
+	message: Message<DeliveryJob>,
+	lease: DeliveryLease,
+	config: AppConfig,
+	env: Partial<Record<string, unknown>>,
+	repository: DeliveryRepository,
+	telegram: TelegramClient,
+): Promise<void> {
 	try {
-		const result = await deliver(lease, config, telegram);
+		const result = await deliver(lease, config, env, telegram);
 		const marked = await repository.markSent(
 			lease.deliveryId,
 			lease.leaseToken,
@@ -120,9 +174,10 @@ async function consumeMessage(
 async function deliver(
 	lease: DeliveryLease,
 	config: AppConfig,
+	env: Partial<Record<string, unknown>>,
 	telegram: TelegramClient,
 ): Promise<{ messageId: string | null }> {
-	const destination = findDestination(config, lease.destinationKey);
+	const destination = resolveDeliveryDestination(lease, config, env);
 	if (!destination) {
 		throw new PermanentDeliveryError(
 			`Unknown destination: ${lease.destinationKey}`,
@@ -134,6 +189,7 @@ async function deliver(
 	if (!message) {
 		throw new PermanentDeliveryError('Telegram message is empty', 'EMPTY_MESSAGE');
 	}
+	const threadId = destination.messageThreadId ?? null;
 
 	if (lease.imageUrl) {
 		try {
@@ -142,6 +198,7 @@ async function deliver(
 				lease.imageUrl,
 				message,
 				destination.parseMode,
+				threadId,
 			);
 		} catch (error) {
 			if (!(error instanceof PermanentDeliveryError)) throw error;
@@ -159,7 +216,27 @@ async function deliver(
 		message,
 		destination.parseMode,
 		lease.link,
+		threadId,
 	);
+}
+
+function resolveDeliveryDestination(
+	lease: DeliveryLease,
+	config: AppConfig,
+	env: Partial<Record<string, unknown>>,
+): DeliveryDestinationConfig | null {
+	try {
+		return resolveDestinationConfig(config, env, {
+			destinationKey: lease.destinationKey,
+			configJson: lease.destinationConfigJson,
+			secretRef: lease.destinationSecretRef,
+		});
+	} catch (error) {
+		throw new PermanentDeliveryError(
+			errorMessage(error),
+			'INVALID_DESTINATION_CONFIG',
+		);
+	}
 }
 
 async function handleUnavailableDelivery(

@@ -55,4 +55,5 @@ jobs:
         run: node scripts/smoke-health.mjs
         env:
           EXPECTED_VERSION_TAG: ${{ github.sha }}
+          READINESS_TOKEN: ${{ secrets.READINESS_TOKEN }}
           WORKER_BASE_URL: https://telegram-hub.fuhanfeng.workers.dev

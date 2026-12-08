@@ -185,9 +185,9 @@ describe('scheduled handler', () => {
 		expect(sendIngestionBatch.mock.calls[1][0]).toHaveLength(2);
 	});
 
-	it('runs only compaction for the cleanup cron', async () => {
+	it('runs compaction and prunes expired observations for the cleanup cron', async () => {
 		const repository = new DeliveryRepository(env.DB);
-		await repository.upsertItems('rss:it-home', 'telegram:IT_HOME', [ITEM], 1_000);
+		await repository.upsertItems('rss:it-home', 'telegram:IT_HOME', [ITEM], 1_000, 'rss:it_home');
 		const [deliveryId] = await repository.claimDispatchable(1_000);
 		await repository.acquireLease(deliveryId, 'cleanup-lease', 1_000);
 		await repository.markSent(deliveryId, 'cleanup-lease', '1', 1_001);
@@ -209,5 +209,25 @@ describe('scheduled handler', () => {
 			metadata_json: string;
 		}>();
 		expect(item).toEqual({ description: null, image_url: null, metadata_json: '{}' });
+		const observations = await env.DB.prepare(`
+			SELECT COUNT(*) AS count FROM item_observations
+		`).first<{ count: number }>();
+		expect(observations).toEqual({ count: 0 });
+	});
+
+	it('recovers and redispatches expired sending leases during the five-minute sweep', async () => {
+		const repository = new DeliveryRepository(env.DB);
+		const sweepTime = Math.floor(Date.parse('2026-07-10T04:05:00Z') / 1_000);
+		await repository.upsertItems('rss:it-home', 'telegram:IT_HOME', [ITEM], sweepTime - 300);
+		const [deliveryId] = await repository.claimDispatchable(sweepTime - 300);
+		await repository.acquireLease(deliveryId, 'expired-lease', sweepTime - 300, 120);
+
+		await worker.scheduled(createScheduledController({
+			cron: UPDATE_CRON,
+			scheduledTime: new Date(sweepTime * 1_000),
+		}), workerEnv);
+
+		expect(sendDeliveryBatch).toHaveBeenCalledTimes(1);
+		await expect(repository.getState(deliveryId)).resolves.toMatchObject({ status: 'queued' });
 	});
 });

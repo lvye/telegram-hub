@@ -133,7 +133,7 @@ describe('D1SourceCatalog', () => {
 		await expect(catalog.get('rss:missing')).resolves.toBeNull();
 	});
 
-	it('rejects duplicate active routes in a point lookup', async () => {
+	it('combines multiple active routes, route filters, D1 destinations, and adaptive polling config', async () => {
 		await seedConnector({
 			sourceKey: 'rss:it-home',
 			sourceType: 'rss_feed',
@@ -146,19 +146,51 @@ describe('D1SourceCatalog', () => {
 				url: 'https://www.ithome.com/rss/',
 				parser: 'it-home',
 				identityStrategy: 'external-id',
+				maxPollIntervalSeconds: 600,
 			},
 		});
-		await seedDestination(env.DB, 'telegram:IT_HOME', NOW);
 		await env.DB.prepare(`
-			INSERT INTO source_routes (source_id, destination_id, status, created_at, updated_at)
-			SELECT sources.id, destinations.id, 'active', ?, ?
+			INSERT INTO destinations (
+				destination_key, provider_key, adapter_key, status,
+				config_json, created_at, updated_at
+			) VALUES ('telegram:ai-topic', 'telegram', 'telegram.bot', 'active', ?, ?, ?)
+		`).bind(
+			JSON.stringify({ chatId: '-100999', messageThreadId: 12, messageFormat: 'article' }),
+			NOW,
+			NOW,
+		).run();
+		await env.DB.prepare(`
+			INSERT INTO source_routes (source_id, destination_id, status, filter_json, created_at, updated_at)
+			SELECT sources.id, destinations.id, 'active', ?, ?, ?
 			FROM sources, destinations
 			WHERE sources.source_key = 'rss:it-home'
-				AND destinations.destination_key = 'telegram:it-home'
-		`).bind(NOW, NOW).run();
+				AND destinations.destination_key = 'telegram:ai-topic'
+		`).bind(
+			JSON.stringify({ includeKeywords: ['AI'], excludeRetweets: true }),
+			NOW,
+			NOW,
+		).run();
 
-		await expect(new D1SourceCatalog(env.DB, getConfig(env)).get('rss:it_home'))
-			.rejects.toThrow('Duplicate source rss:it_home');
+		const catalog = new D1SourceCatalog(env.DB, getConfig(env), env as unknown as Record<string, unknown>);
+		const loaded = await catalog.get('rss:it_home');
+		expect(loaded).toMatchObject({
+			sourceId: 'rss:it_home',
+			destinationKey: 'telegram:ai-topic',
+			pollEveryMinutes: 1,
+			maxPollEveryMinutes: 10,
+			routes: [
+				{
+					destinationKey: 'telegram:ai-topic',
+					destinationConfigured: true,
+					filter: { includeKeywords: ['AI'], excludeRetweets: true },
+				},
+				{
+					destinationKey: 'telegram:twitter',
+					destinationConfigured: true,
+				},
+			],
+		});
+		await expect(catalog.list()).resolves.toHaveLength(1);
 	});
 
 	it('requires the API secret only for an active TwitterAPI.io connector', async () => {

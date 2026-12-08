@@ -5,6 +5,7 @@ if (isMainModule()) {
 	const result = await smokeHealth({
 		baseUrl: requiredEnv('WORKER_BASE_URL'),
 		expectedVersionTag: requiredEnv('EXPECTED_VERSION_TAG'),
+		readinessToken: optionalEnv('READINESS_TOKEN'),
 	});
 	console.info(JSON.stringify({
 		event: 'deployment_smoke_succeeded',
@@ -18,6 +19,7 @@ if (isMainModule()) {
 export async function smokeHealth({
 	baseUrl,
 	expectedVersionTag,
+	readinessToken = null,
 	fetchImpl = fetch,
 	delayImpl = delay,
 	logger = console,
@@ -25,12 +27,15 @@ export async function smokeHealth({
 }) {
 	const healthUrl = new URL('/health', baseUrl);
 	const readinessUrl = new URL('/health/ready', baseUrl);
+	const normalizedToken = typeof readinessToken === 'string' && readinessToken.trim()
+		? readinessToken.trim()
+		: null;
 	let lastFailure = 'smoke test did not run';
 	for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
 		try {
 			const [health, readiness] = await Promise.all([
 				fetchJson(fetchImpl, healthUrl),
-				fetchJson(fetchImpl, readinessUrl),
+				fetchJson(fetchImpl, readinessUrl, normalizedToken),
 			]);
 			const valid = health.response.ok
 				&& health.payload?.service === 'telegram-hub'
@@ -72,9 +77,13 @@ export async function smokeHealth({
 	throw new Error(`Deployment smoke test failed after ${maxAttempts} attempts: ${lastFailure}`);
 }
 
-async function fetchJson(fetchImpl, url) {
+async function fetchJson(fetchImpl, url, bearerToken = null) {
+	const headers = {
+		'cache-control': 'no-cache',
+		...(bearerToken ? { authorization: `Bearer ${bearerToken}` } : {}),
+	};
 	const response = await fetchImpl(url, {
-		headers: { 'cache-control': 'no-cache' },
+		headers,
 		signal: AbortSignal.timeout(10_000),
 	});
 	return { response, payload: await response.json() };
@@ -84,6 +93,11 @@ function requiredEnv(name) {
 	const value = process.env[name]?.trim();
 	if (!value) throw new Error(`Missing required environment variable: ${name}`);
 	return value;
+}
+
+function optionalEnv(name) {
+	const value = process.env[name]?.trim();
+	return value || null;
 }
 
 function isMainModule() {

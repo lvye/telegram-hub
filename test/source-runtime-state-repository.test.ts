@@ -156,4 +156,44 @@ describe('SourceRuntimeStateRepository', () => {
 		await expect(repository.claimForQueue('rss:it_home', 'queue', NOW + 301, 300))
 			.resolves.toBe(false);
 	});
+
+	it('backs off opt-in adaptive polling across idle runs and resets immediately on activity', async () => {
+		let now = NOW;
+		const runIdle = async (token: string) => {
+			await expect(repository.claimForQueue('rss:it_home', `q:${token}`, now, 300)).resolves.toBe(true);
+			await expect(repository.acquireQueuedLease('rss:it_home', `q:${token}`, `l:${token}`, now, 300))
+				.resolves.toBe(true);
+			await expect(repository.markSucceeded('rss:it_home', `l:${token}`, now + 60, now, {
+				hadActivity: false,
+				basePollSeconds: 60,
+				maxPollSeconds: 300,
+			})).resolves.toBe(true);
+			const state = await repository.get('rss:it_home');
+			now = state!.nextPollAt;
+			return state!;
+		};
+
+		// First 2 idle polls keep base 60s cadence; 3rd -> 120s; 4th -> 240s; 5th -> capped at 300s.
+		expect((await runIdle('1')).nextPollAt - NOW).toBe(60);
+		expect((await runIdle('2')).nextPollAt - (NOW + 60)).toBe(60);
+		expect((await runIdle('3')).nextPollAt - (NOW + 120)).toBe(120);
+		expect((await runIdle('4')).nextPollAt - (NOW + 240)).toBe(240);
+		const fifth = await runIdle('5');
+		expect(fifth.nextPollAt - (NOW + 480)).toBe(300);
+		expect(fifth.idleCount).toBe(5);
+
+		// Activity resets idleCount to 0 and snaps back to base 60s interval.
+		await expect(repository.claimForQueue('rss:it_home', 'q:active', now, 300)).resolves.toBe(true);
+		await expect(repository.acquireQueuedLease('rss:it_home', 'q:active', 'l:active', now, 300))
+			.resolves.toBe(true);
+		await expect(repository.markSucceeded('rss:it_home', 'l:active', now + 60, now, {
+			hadActivity: true,
+			basePollSeconds: 60,
+			maxPollSeconds: 300,
+		})).resolves.toBe(true);
+		await expect(repository.get('rss:it_home')).resolves.toMatchObject({
+			idleCount: 0,
+			nextPollAt: now + 60,
+		});
+	});
 });

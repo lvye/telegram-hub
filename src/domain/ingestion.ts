@@ -10,12 +10,26 @@ export interface CanonicalItem {
 	metadata?: Record<string, unknown>;
 }
 
+export interface SourceRouteFilter {
+	includeKeywords?: string[];
+	excludeKeywords?: string[];
+	excludeRetweets?: boolean;
+}
+
+export interface SourceRouteDefinition {
+	destinationKey: string;
+	filter?: SourceRouteFilter;
+	destinationConfigured?: boolean;
+}
+
 export interface SourceDefinition<TConfig = unknown> {
 	sourceId: string;
 	adapterKey: string;
 	identityNamespace: string;
 	destinationKey: string;
+	routes?: SourceRouteDefinition[];
 	pollEveryMinutes: number;
+	maxPollEveryMinutes?: number;
 	config: TConfig;
 }
 

@@ -5,7 +5,10 @@ import {
 	INGESTION_QUEUE_NAME,
 } from './config';
 import { consumeDeadLetterBatch, consumeDeliveryBatch } from './delivery/consumer';
-import { dispatchReadyDeliveries } from './delivery/dispatcher';
+import {
+	dispatchReadyDeliveries,
+	sweepReadyDeliveries,
+} from './delivery/dispatcher';
 import type { DeliveryJob } from './domain/delivery';
 import type { IngestionJob } from './domain/ingestion';
 import { logSourceReadiness, sourceReadiness } from './health/readiness';
@@ -153,7 +156,7 @@ async function runUpdate(
 	const maintenance = new Set(sourceMaintenanceStagesFor(scheduledTime));
 	const stages: Array<readonly [string, () => Promise<unknown>]> = [];
 	if (shouldSweepDeliveries(scheduledTime)) {
-		stages.push(['delivery_dispatch', () => dispatchReadyDeliveries(env, config)]);
+		stages.push(['delivery_dispatch', () => sweepReadyDeliveries(env, config, scheduledTime)]);
 	}
 	if (maintenance.has('source_sync')) {
 		stages.push(['source_sync', () => syncSourceRuntime(env, scheduledTime)]);

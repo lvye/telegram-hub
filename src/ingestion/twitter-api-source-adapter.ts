@@ -13,6 +13,7 @@ import type {
 import { fetchTwitterApiIoBatch, type TwitterApiIoBatch } from './twitterapi-io';
 
 export const TWITTER_API_IO_USER_ADAPTER_KEY = 'twitterapi-io.user-timeline';
+const TWITTER_API_IO_TWEET_READ_USD_MICROS = 150;
 
 export class TwitterApiIoUserSourceAdapter implements SourceAdapter<TwitterApiIoUserAdapterConfig> {
 	readonly key = TWITTER_API_IO_USER_ADAPTER_KEY;
@@ -63,6 +64,16 @@ export class TwitterApiIoUserSourceAdapter implements SourceAdapter<TwitterApiIo
 				provider: 'twitterapi-io',
 				paginationComplete: apiBatch.completed,
 				paginationStopReason: apiBatch.stopReason,
+				...(apiBatch.requestCount !== undefined ? {
+					usage: [{
+						operationKey: 'tweet.timeline.read',
+						providerKey: 'twitterapi_io',
+						requestCount: apiBatch.requestCount,
+						resourceCount: apiBatch.resourceCount ?? 0,
+						billableUnitCount: apiBatch.billableUnitCount ?? 0,
+						unitPriceUsdMicros: TWITTER_API_IO_TWEET_READ_USD_MICROS,
+					}],
+				} : {}),
 				...(checkpoint.lastSuccessfulPollAt === null
 					? {
 						initialization: {

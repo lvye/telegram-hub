@@ -1,30 +1,27 @@
-import { normalizeDestinationKey } from '../config';
 import type {
 	DeliveryLease,
 	DeliveryState,
 } from '../domain/delivery';
 import type { CanonicalItem, ProviderUsage } from '../domain/ingestion';
-import {
-	EMPTY_SOURCE_HTTP_CACHE_ENTRY,
-	type SourceHttpCacheEntry,
-} from '../ingestion/source-http-cache';
 import type {
-	TwitterApiIoCheckpoint,
-	TwitterApiIoCheckpointProgress,
-} from '../ingestion/twitter-api-checkpoint';
+	SourceCursorCheckpoint,
+	SourceCursorCheckpointProgress,
+} from '../ingestion/source-cursor-checkpoint';
+import type { SourceHttpCacheEntry } from '../ingestion/source-http-cache';
+import { CheckpointRepository } from './checkpoint-repository';
+import { ContentRepository } from './content-repository';
 import type {
 	IngestionRepository,
 	ResolvedItemCandidate,
+	RouteExistingItemsTarget,
+	RouteNewItemsTarget,
 } from './ingestion-repository';
-
-interface IdentityMatchRow {
-	identity_value: string;
-	item_id: number;
-}
 
 interface DeliveryLeaseRow {
 	delivery_id: number;
 	destination_key: string;
+	destination_config_json: string | null;
+	destination_secret_ref: string | null;
 	lease_token: string;
 	attempt_count: number;
 	source_key: string;
@@ -47,432 +44,114 @@ interface DeliveryStateRow {
 	last_error_code: string | null;
 }
 
-interface CheckpointRow {
-	initialized_at: number;
-	high_water_identity: string | null;
-	cursor: string | null;
-	pending_high_water_identity: string | null;
-	last_success_at: number | null;
-}
-
-const UPSERT_CHUNK_SIZE = 9;
-const UPDATE_ID_CHUNK_SIZE = 98;
-const IDENTITY_LOOKUP_CHUNK_SIZE = 99;
-const OBSERVATION_REFRESH_SECONDS = 24 * 60 * 60;
+const UPDATE_ID_CHUNK_SIZE = 90;
 const MAX_ERROR_LENGTH = 1_000;
 
 export class DeliveryRepository implements IngestionRepository {
-	constructor(private readonly db: D1Database) {}
+	private readonly checkpoints: CheckpointRepository;
+	private readonly content: ContentRepository;
 
-	async recordProviderUsage(
+	constructor(private readonly db: D1Database) {
+		this.checkpoints = new CheckpointRepository(db);
+		this.content = new ContentRepository(db);
+	}
+
+	recordProviderUsage(
 		sourceId: string,
 		usage: ProviderUsage[],
-		now = currentUnixTime(),
+		now?: number,
 	): Promise<void> {
-		if (usage.length === 0) return;
-		for (const entry of usage) validateProviderUsage(entry);
-
-		const results = await this.db.batch(usage.map((entry) => this.db.prepare(`
-			INSERT INTO provider_usage_daily (
-				usage_day, connector_id, provider_key, operation_key,
-				request_count, resource_count, billable_unit_count,
-				unit_price_usd_micros, created_at, updated_at
-			)
-			SELECT
-				strftime('%Y-%m-%d', ?, 'unixepoch'), connectors.id, ?, ?,
-				?, ?, ?, ?, ?, ?
-			FROM source_connectors AS connectors
-			WHERE connectors.connector_key = ?
-			ON CONFLICT (
-				usage_day, connector_id, operation_key, unit_price_usd_micros
-			) DO UPDATE SET
-				request_count = provider_usage_daily.request_count + excluded.request_count,
-				resource_count = provider_usage_daily.resource_count + excluded.resource_count,
-				billable_unit_count = provider_usage_daily.billable_unit_count
-					+ excluded.billable_unit_count,
-				updated_at = excluded.updated_at
-		`).bind(
-			now,
-			entry.providerKey,
-			entry.operationKey,
-			entry.requestCount,
-			entry.resourceCount,
-			entry.billableUnitCount,
-			entry.unitPriceUsdMicros,
-			now,
-			now,
-			sourceId,
-		)));
-		if (results.some((result) => (result.meta.changes ?? 0) !== 1)) {
-			throw new Error(`Could not record provider usage for ${sourceId}`);
-		}
+		return this.checkpoints.recordProviderUsage(sourceId, usage, now);
 	}
 
-	async getSourceProviderMetadata(sourceId: string): Promise<Record<string, unknown>> {
-		const row = await this.db.prepare(`
-			SELECT checkpoints.checkpoint_json
-			FROM source_connector_checkpoints AS checkpoints
-			JOIN source_connectors AS connectors ON connectors.id = checkpoints.connector_id
-			WHERE connectors.connector_key = ?
-		`).bind(sourceId).first<{ checkpoint_json: string }>();
-		return row ? jsonRecord(row.checkpoint_json) : {};
+	getSourceProviderMetadata(sourceId: string): Promise<Record<string, unknown>> {
+		return this.checkpoints.getSourceProviderMetadata(sourceId);
 	}
 
-	async mergeSourceProviderMetadata(
+	mergeSourceProviderMetadata(
 		sourceId: string,
 		metadata: Record<string, unknown>,
-		now = currentUnixTime(),
+		now?: number,
 	): Promise<void> {
-		const metadataJson = JSON.stringify(metadata);
-		const result = await this.db.prepare(`
-			INSERT INTO source_connector_checkpoints (
-				connector_id, initialized_at, checkpoint_json, updated_at
-			)
-			SELECT connectors.id, sources.created_at, ?, ?
-			FROM source_connectors AS connectors
-			JOIN sources ON sources.id = connectors.source_id
-			WHERE connectors.connector_key = ?
-			ON CONFLICT (connector_id) DO UPDATE SET
-				checkpoint_json = json_patch(
-					source_connector_checkpoints.checkpoint_json,
-					excluded.checkpoint_json
-				),
-				updated_at = excluded.updated_at
-		`).bind(metadataJson, now, sourceId).run();
-		if ((result.meta.changes ?? 0) !== 1) {
-			throw new Error(`Could not update provider metadata for ${sourceId}`);
-		}
+		return this.checkpoints.mergeSourceProviderMetadata(sourceId, metadata, now);
 	}
 
-	async upsertItems(
+	upsertItems(
 		identityNamespace: string,
-		destinationKey: string,
+		destination: string | readonly RouteNewItemsTarget[],
 		items: CanonicalItem[],
-		now = currentUnixTime(),
+		now?: number,
 		sourceId?: string,
-	): Promise<void> {
-		if (items.length === 0) return;
-		const statements: D1PreparedStatement[] = [];
-		for (let offset = 0; offset < items.length; offset += UPSERT_CHUNK_SIZE) {
-			const chunk = items.slice(offset, offset + UPSERT_CHUNK_SIZE);
-			const placeholders = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
-			statements.push(this.db.prepare(`
-				INSERT INTO content_items (
-					identity_namespace, canonical_id, title, description, url,
-					author_name, image_url, published_at, metadata_json,
-					created_at, updated_at
-				) VALUES ${placeholders}
-				ON CONFLICT (identity_namespace, canonical_id) DO UPDATE SET
-					title = excluded.title,
-					description = excluded.description,
-					url = excluded.url,
-					author_name = excluded.author_name,
-					image_url = excluded.image_url,
-					published_at = excluded.published_at,
-					metadata_json = excluded.metadata_json,
-					updated_at = excluded.updated_at
-				WHERE content_items.title IS NOT excluded.title
-					OR content_items.description IS NOT excluded.description
-					OR content_items.url IS NOT excluded.url
-					OR content_items.author_name IS NOT excluded.author_name
-					OR content_items.image_url IS NOT excluded.image_url
-					OR content_items.published_at IS NOT excluded.published_at
-					OR content_items.metadata_json IS NOT excluded.metadata_json
-			`).bind(...chunk.flatMap((item) => [
-				identityNamespace,
-				item.externalId,
-				item.title,
-				item.description,
-				item.link,
-				item.author,
-				item.imageUrl,
-				item.publishedAt,
-				JSON.stringify(item.metadata ?? {}),
-				now,
-				now,
-			])));
-		}
-
-		const candidates = candidatePayload(items);
-		statements.push(this.db.prepare(`
-			WITH candidates AS MATERIALIZED (
-				SELECT
-					candidate.value,
-					CAST(json_extract(candidate.value, '$.externalId') AS TEXT) AS external_id,
-					(
-						SELECT items.id
-						FROM content_items AS items
-						WHERE items.identity_namespace = ?
-							AND items.canonical_id = CAST(
-								json_extract(candidate.value, '$.externalId') AS TEXT
-							)
-					) AS item_id
-				FROM json_each(?) AS candidate
-			)
-			INSERT INTO item_identities (
-				identity_namespace, identity_value, item_id, identity_kind, created_at
-			)
-			SELECT
-				?,
-				CAST(alias.value AS TEXT),
-				candidates.item_id,
-				CASE
-					WHEN CAST(alias.value AS TEXT) LIKE 'http%' THEN 'url'
-					WHEN CAST(alias.value AS TEXT) = candidates.external_id
-						THEN 'canonical'
-					ELSE 'provider_id'
-				END,
-				?
-			FROM candidates
-			JOIN json_each(candidates.value, '$.aliases') AS alias
-			WHERE alias.type = 'text' AND length(trim(CAST(alias.value AS TEXT))) > 0
-			ON CONFLICT (identity_namespace, identity_value) DO NOTHING
-		`).bind(identityNamespace, candidates, identityNamespace, now));
-
-		if (sourceId) {
-			statements.push(this.db.prepare(`
-				WITH candidates AS MATERIALIZED (
-					SELECT
-						CAST(json_extract(candidate.value, '$.externalId') AS TEXT) AS external_id,
-						CAST(json_extract(candidate.value, '$.metadataJson') AS TEXT) AS metadata_json,
-						(
-							SELECT items.id
-							FROM content_items AS items
-							WHERE items.identity_namespace = ?
-								AND items.canonical_id = CAST(
-									json_extract(candidate.value, '$.externalId') AS TEXT
-								)
-						) AS item_id
-					FROM json_each(?) AS candidate
-				)
-				INSERT INTO item_observations (
-					connector_id, item_id, provider_item_id,
-					first_observed_at, last_observed_at, metadata_json
-				)
-				SELECT
-					connectors.id,
-					candidates.item_id,
-					candidates.external_id,
-					?, ?, candidates.metadata_json
-				FROM candidates
-				JOIN source_connectors AS connectors ON connectors.connector_key = ?
-				ON CONFLICT (connector_id, item_id) DO UPDATE SET
-					last_observed_at = excluded.last_observed_at,
-					metadata_json = excluded.metadata_json
-			`).bind(identityNamespace, candidates, now, now, sourceId));
-		}
-
-		statements.push(this.insertDeliveriesStatement(
-			identityNamespace,
-			destinationKey,
-			candidates,
-			now,
-			sourceId,
-		));
-		await this.db.batch(statements);
+	): Promise<number> {
+		return this.content.upsertItems(identityNamespace, destination, items, now, sourceId);
 	}
 
-	async resolveExistingItems(
+	resolveExistingItems(
 		identityNamespace: string,
 		candidates: Array<Pick<CanonicalItem, 'externalId' | 'identityAliases'>>,
 	): Promise<ResolvedItemCandidate[]> {
-		if (candidates.length === 0) return [];
-
-		const candidateIdsByAlias = new Map<string, Set<string>>();
-		const candidateOrder: string[] = [];
-		const seenCandidateIds = new Set<string>();
-		for (const candidate of candidates) {
-			if (!seenCandidateIds.has(candidate.externalId)) {
-				candidateOrder.push(candidate.externalId);
-				seenCandidateIds.add(candidate.externalId);
-			}
-			for (const alias of new Set([candidate.externalId, ...(candidate.identityAliases ?? [])])) {
-				const candidateIds = candidateIdsByAlias.get(alias) ?? new Set<string>();
-				candidateIds.add(candidate.externalId);
-				candidateIdsByAlias.set(alias, candidateIds);
-			}
-		}
-
-		const itemIdsByCandidate = new Map<string, Set<number>>();
-		const aliases = [...candidateIdsByAlias.keys()];
-		for (let offset = 0; offset < aliases.length; offset += IDENTITY_LOOKUP_CHUNK_SIZE) {
-			const chunk = aliases.slice(offset, offset + IDENTITY_LOOKUP_CHUNK_SIZE);
-			const placeholders = chunk.map(() => '?').join(',');
-			const result = await this.db.prepare(`
-				SELECT identity_value, item_id
-				FROM item_identities
-				WHERE identity_namespace = ? AND identity_value IN (${placeholders})
-			`).bind(identityNamespace, ...chunk).all<IdentityMatchRow>();
-			for (const row of result.results) {
-				for (const candidateId of candidateIdsByAlias.get(row.identity_value) ?? []) {
-					const itemIds = itemIdsByCandidate.get(candidateId) ?? new Set<number>();
-					itemIds.add(row.item_id);
-					itemIdsByCandidate.set(candidateId, itemIds);
-				}
-			}
-		}
-
-		const ambiguous = candidateOrder.filter((candidateId) => (
-			(itemIdsByCandidate.get(candidateId)?.size ?? 0) > 1
-		));
-		if (ambiguous.length > 0) {
-			throw new Error(
-				`Ambiguous item identities for ${identityNamespace}: `
-				+ `${ambiguous.length} candidate(s) matched multiple items`,
-			);
-		}
-
-		return candidateOrder.flatMap((externalId) => {
-			const itemId = itemIdsByCandidate.get(externalId)?.values().next().value;
-			return itemId === undefined ? [] : [{ externalId, itemId }];
-		});
+		return this.content.resolveExistingItems(identityNamespace, candidates);
 	}
 
-	async observeAndEnsureDeliveries(
-		destinationKey: string,
+	observeAndEnsureDeliveries(
+		destination: string | readonly RouteExistingItemsTarget[],
 		candidates: ResolvedItemCandidate[],
-		now = currentUnixTime(),
+		now?: number,
 		sourceId?: string,
 	): Promise<number> {
-		if (candidates.length === 0) return 0;
-		const payload = resolvedCandidatePayload(candidates);
-		const statements: D1PreparedStatement[] = [];
-		if (sourceId) {
-			statements.push(this.db.prepare(`
-				INSERT INTO item_observations (
-					connector_id, item_id, provider_item_id,
-					first_observed_at, last_observed_at, metadata_json
-				)
-				SELECT
-					connectors.id,
-					CAST(json_extract(candidate.value, '$.itemId') AS INTEGER),
-					CAST(json_extract(candidate.value, '$.externalId') AS TEXT),
-					?, ?, '{}'
-				FROM json_each(?) AS candidate
-				JOIN source_connectors AS connectors ON connectors.connector_key = ?
-				ON CONFLICT (connector_id, item_id) DO UPDATE SET
-					last_observed_at = excluded.last_observed_at
-				WHERE excluded.last_observed_at - item_observations.last_observed_at >= ?
-			`).bind(now, now, payload, sourceId, OBSERVATION_REFRESH_SECONDS));
-		}
-		statements.push(this.db.prepare(`
-			INSERT OR IGNORE INTO message_deliveries (
-				item_id, destination_id, trigger_source_id,
-				state, next_attempt_at, created_at, updated_at
-			)
-			SELECT DISTINCT
-				CAST(json_extract(candidate.value, '$.itemId') AS INTEGER),
-				destinations.id,
-				connectors.source_id,
-				'pending', ?, ?, ?
-			FROM json_each(?) AS candidate
-			JOIN destinations ON destinations.destination_key = ?
-			LEFT JOIN source_connectors AS connectors ON connectors.connector_key = ?
-		`).bind(
-			now,
-			now,
-			now,
-			payload,
-			normalizeDestinationKey(destinationKey),
-			sourceId ?? null,
-		));
-		const results = await this.db.batch(statements);
-		return results[results.length - 1]?.meta.changes ?? 0;
+		return this.content.observeAndEnsureDeliveries(destination, candidates, now, sourceId);
 	}
 
-	async getOrCreateSourceProviderState(
+	getOrCreateSourceProviderState(
 		identityNamespace: string,
 		checkpointKey: string,
 		fallbackInitializedAt: number,
-		overlapSeconds = 60,
-		bootstrapUserName: string | null = null,
-	): Promise<TwitterApiIoCheckpoint> {
-		const existing = await this.getCheckpoint(checkpointKey);
-		if (existing) return existing;
-		const bootstrap = await this.db.prepare(`
-			WITH latest AS (
-				SELECT identities.identity_value, items.published_at
-				FROM item_identities AS identities
-				JOIN content_items AS items ON items.id = identities.item_id
-				WHERE identities.identity_namespace = ?
-					AND identities.identity_value GLOB 'twitter:[0-9]*'
-					AND (
-						? IS NULL
-						OR instr(lower(COALESCE(items.url, '')), '/' || lower(?) || '/status/') > 0
-					)
-				ORDER BY (items.published_at IS NULL), items.published_at DESC, items.id DESC
-				LIMIT 1
-			)
-			SELECT
-				latest.identity_value AS high_water_identity,
-				COALESCE(latest.published_at, ?) AS published_at
-			FROM (SELECT 1)
-			LEFT JOIN latest ON 1 = 1
-		`).bind(
+		overlapSeconds?: number,
+		bootstrapUserName?: string | null,
+	): Promise<SourceCursorCheckpoint> {
+		return this.checkpoints.getOrCreateSourceProviderState(
 			identityNamespace,
-			bootstrapUserName,
-			bootstrapUserName,
-			fallbackInitializedAt,
-		).first<{ high_water_identity: string | null; published_at: number }>();
-		if (!bootstrap) throw new Error(`Could not bootstrap checkpoint ${checkpointKey}`);
-
-		await this.db.prepare(`
-			INSERT OR IGNORE INTO source_connector_checkpoints (
-				connector_id, initialized_at, high_water_identity, updated_at
-			)
-			SELECT id, ?, ?, unixepoch('now')
-			FROM source_connectors
-			WHERE connector_key = ?
-		`).bind(
-			Math.max(0, bootstrap.published_at - overlapSeconds),
-			bootstrap.high_water_identity,
 			checkpointKey,
-		).run();
-		const created = await this.getCheckpoint(checkpointKey);
-		if (!created) throw new Error(`Missing v2 checkpoint ${checkpointKey}`);
-		return created;
+			fallbackInitializedAt,
+			overlapSeconds,
+			bootstrapUserName,
+		);
 	}
 
-	async updateSourceIngestionProgress(
-		_identityNamespace: string,
+	updateSourceIngestionProgress(
+		identityNamespace: string,
 		checkpointKey: string,
-		previous: TwitterApiIoCheckpoint,
-		progress: TwitterApiIoCheckpointProgress,
-		now = currentUnixTime(),
+		previous: SourceCursorCheckpoint,
+		progress: SourceCursorCheckpointProgress,
+		now?: number,
 	): Promise<void> {
-		if (
-			progress.highWaterExternalId === previous.highWaterExternalId
-			&& progress.nextCursor === previous.nextCursor
-			&& progress.pendingHighWaterExternalId === previous.pendingHighWaterExternalId
-		) return;
-
-		const result = await this.db.prepare(`
-			UPDATE source_connector_checkpoints
-			SET
-				version = version + 1,
-				high_water_identity = ?,
-				cursor = ?,
-				pending_high_water_identity = ?,
-				updated_at = ?
-			WHERE connector_id = (
-				SELECT id FROM source_connectors WHERE connector_key = ?
-			)
-				AND high_water_identity IS ?
-				AND cursor IS ?
-				AND pending_high_water_identity IS ?
-		`).bind(
-			progress.highWaterExternalId,
-			progress.nextCursor,
-			progress.pendingHighWaterExternalId,
-			now,
+		return this.checkpoints.updateSourceIngestionProgress(
+			identityNamespace,
 			checkpointKey,
-			previous.highWaterExternalId,
-			previous.nextCursor,
-			previous.pendingHighWaterExternalId,
-		).run();
-		if ((result.meta.changes ?? 0) !== 1) {
-			throw new Error(`Checkpoint changed concurrently for ${checkpointKey}`);
-		}
+			previous,
+			progress,
+			now,
+		);
+	}
+
+	getSourceHttpCache(sourceId: string): Promise<SourceHttpCacheEntry> {
+		return this.checkpoints.getSourceHttpCache(sourceId);
+	}
+
+	setSourceHttpCache(
+		sourceId: string,
+		entry: SourceHttpCacheEntry,
+		now?: number,
+	): Promise<void> {
+		return this.checkpoints.setSourceHttpCache(sourceId, entry, now);
+	}
+
+	compactDeliveredItems(retentionDays: number, now?: number): Promise<number> {
+		return this.content.compactDeliveredItems(retentionDays, now);
+	}
+
+	pruneExpiredObservations(retentionDays: number, now?: number): Promise<number> {
+		return this.content.pruneExpiredObservations(retentionDays, now);
 	}
 
 	async claimDispatchable(now = currentUnixTime(), limit = 100): Promise<number[]> {
@@ -530,6 +209,8 @@ export class DeliveryRepository implements IngestionRepository {
 				SELECT
 					deliveries.id AS delivery_id,
 					destinations.destination_key,
+					destinations.config_json AS destination_config_json,
+					destinations.secret_ref AS destination_secret_ref,
 					deliveries.lease_token,
 					deliveries.attempt_count,
 					items.identity_namespace AS source_key,
@@ -724,157 +405,14 @@ export class DeliveryRepository implements IngestionRepository {
 		]);
 		return (sending.meta.changes ?? 0) + (queued.meta.changes ?? 0);
 	}
-
-	async compactDeliveredItems(retentionDays: number, now = currentUnixTime()): Promise<number> {
-		const cutoff = now - retentionDays * 86_400;
-		// Driven by idx_content_items_compactable so the sweep reads only items
-		// that still hold content, not every delivery row ever written.
-		const result = await this.db.prepare(`
-			UPDATE content_items
-			SET
-				title = NULL, description = NULL, author_name = NULL,
-				image_url = NULL, metadata_json = '{}', updated_at = ?
-			WHERE (title IS NOT NULL OR description IS NOT NULL OR image_url IS NOT NULL)
-				AND EXISTS (
-					SELECT 1
-					FROM message_deliveries
-					WHERE message_deliveries.item_id = content_items.id
-				)
-				AND NOT EXISTS (
-					SELECT 1
-					FROM message_deliveries
-					WHERE message_deliveries.item_id = content_items.id
-						AND (
-							message_deliveries.state NOT IN ('sent', 'dead', 'blocked')
-							OR message_deliveries.updated_at > ?
-						)
-				)
-		`).bind(now, cutoff).run();
-		return result.meta.changes ?? 0;
-	}
-
-	async getSourceHttpCache(sourceId: string): Promise<SourceHttpCacheEntry> {
-		const row = await this.db.prepare(`
-			SELECT checkpoints.checkpoint_json
-			FROM source_connector_checkpoints AS checkpoints
-			JOIN source_connectors AS connectors ON connectors.id = checkpoints.connector_id
-			WHERE connectors.connector_key = ?
-		`).bind(sourceId).first<{ checkpoint_json: string }>();
-		if (!row) return EMPTY_SOURCE_HTTP_CACHE_ENTRY;
-		const record = jsonRecord(row.checkpoint_json);
-		return {
-			etag: typeof record.httpEtag === 'string' ? record.httpEtag : null,
-			lastModified: typeof record.httpLastModified === 'string' ? record.httpLastModified : null,
-		};
-	}
-
-	async setSourceHttpCache(
-		sourceId: string,
-		entry: SourceHttpCacheEntry,
-		now = currentUnixTime(),
-	): Promise<void> {
-		const checkpointJson = JSON.stringify({
-			...(entry.etag ? { httpEtag: entry.etag } : {}),
-			...(entry.lastModified ? { httpLastModified: entry.lastModified } : {}),
-		});
-		await this.db.prepare(`
-			INSERT INTO source_connector_checkpoints (
-				connector_id, initialized_at, checkpoint_json, updated_at
-			)
-			SELECT connectors.id, sources.created_at, ?, ?
-			FROM source_connectors AS connectors
-			JOIN sources ON sources.id = connectors.source_id
-			WHERE connectors.connector_key = ?
-			ON CONFLICT (connector_id) DO UPDATE SET
-				checkpoint_json = json_patch(
-					source_connector_checkpoints.checkpoint_json,
-					excluded.checkpoint_json
-				),
-				updated_at = excluded.updated_at
-		`).bind(checkpointJson, now, sourceId).run();
-	}
-
-	private async getCheckpoint(checkpointKey: string): Promise<TwitterApiIoCheckpoint | null> {
-		const row = await this.db.prepare(`
-			SELECT
-				checkpoints.initialized_at,
-				checkpoints.high_water_identity,
-				checkpoints.cursor,
-				checkpoints.pending_high_water_identity,
-				state.last_success_at
-			FROM source_connector_checkpoints AS checkpoints
-			JOIN source_connectors AS connectors ON connectors.id = checkpoints.connector_id
-			LEFT JOIN source_connector_state AS state ON state.connector_id = connectors.id
-			WHERE connectors.connector_key = ?
-		`).bind(checkpointKey).first<CheckpointRow>();
-		return row ? {
-			highWaterExternalId: row.high_water_identity,
-			initializedAt: row.initialized_at,
-			lastSuccessfulPollAt: row.last_success_at,
-			nextCursor: row.cursor,
-			pendingHighWaterExternalId: row.pending_high_water_identity,
-		} : null;
-	}
-
-	private insertDeliveriesStatement(
-		identityNamespace: string,
-		destinationKey: string,
-		candidates: string,
-		now: number,
-		sourceId?: string,
-	): D1PreparedStatement {
-		return this.db.prepare(`
-			WITH candidates AS MATERIALIZED (
-				SELECT (
-					SELECT items.id
-					FROM content_items AS items
-					WHERE items.identity_namespace = ?
-						AND items.canonical_id = CAST(
-							json_extract(candidate.value, '$.externalId') AS TEXT
-						)
-				) AS item_id
-				FROM json_each(?) AS candidate
-			)
-			INSERT OR IGNORE INTO message_deliveries (
-				item_id, destination_id, trigger_source_id,
-				state, next_attempt_at, created_at, updated_at
-			)
-			SELECT
-				candidates.item_id,
-				destinations.id,
-				connectors.source_id,
-				'pending', ?, ?, ?
-			FROM candidates
-			JOIN destinations ON destinations.destination_key = ?
-			LEFT JOIN source_connectors AS connectors ON connectors.connector_key = ?
-		`).bind(
-			identityNamespace,
-			candidates,
-			now,
-			now,
-			now,
-			normalizeDestinationKey(destinationKey),
-			sourceId ?? null,
-		);
-	}
-}
-
-function candidatePayload(items: CanonicalItem[]): string {
-	return JSON.stringify(items.map((item) => ({
-		externalId: item.externalId,
-		aliases: [...new Set([item.externalId, ...(item.identityAliases ?? [])])],
-		metadataJson: JSON.stringify(item.metadata ?? {}),
-	})));
-}
-
-function resolvedCandidatePayload(items: ResolvedItemCandidate[]): string {
-	return JSON.stringify(items.map(({ externalId, itemId }) => ({ externalId, itemId })));
 }
 
 function mapLease(row: DeliveryLeaseRow): DeliveryLease {
 	return {
 		deliveryId: row.delivery_id,
 		destinationKey: row.destination_key,
+		destinationConfigJson: row.destination_config_json,
+		destinationSecretRef: row.destination_secret_ref,
 		leaseToken: row.lease_token,
 		attemptCount: row.attempt_count,
 		sourceKey: row.source_key,
@@ -891,32 +429,6 @@ function mapLease(row: DeliveryLeaseRow): DeliveryLease {
 
 function truncate(value: string): string {
 	return value.slice(0, MAX_ERROR_LENGTH);
-}
-
-function jsonRecord(value: string): Record<string, unknown> {
-	const parsed: unknown = JSON.parse(value);
-	return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-		? parsed as Record<string, unknown>
-		: {};
-}
-
-function validateProviderUsage(usage: ProviderUsage): void {
-	if (!usage.providerKey.trim() || usage.providerKey !== usage.providerKey.toLowerCase()) {
-		throw new Error('Provider usage providerKey must be non-empty lowercase text');
-	}
-	if (!usage.operationKey.trim() || usage.operationKey !== usage.operationKey.toLowerCase()) {
-		throw new Error('Provider usage operationKey must be non-empty lowercase text');
-	}
-	for (const [name, value] of Object.entries({
-		requestCount: usage.requestCount,
-		resourceCount: usage.resourceCount,
-		billableUnitCount: usage.billableUnitCount,
-		unitPriceUsdMicros: usage.unitPriceUsdMicros,
-	})) {
-		if (!Number.isSafeInteger(value) || value < 0) {
-			throw new Error(`Provider usage ${name} must be a non-negative safe integer`);
-		}
-	}
 }
 
 function currentUnixTime(): number {

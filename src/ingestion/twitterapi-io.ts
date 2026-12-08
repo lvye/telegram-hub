@@ -48,6 +48,9 @@ export interface TwitterApiIoBatch {
 	items: CanonicalItem[];
 	newestExternalId: string | null;
 	nextCursor: string | null;
+	requestCount?: number;
+	resourceCount?: number;
+	billableUnitCount?: number;
 	stopReason: 'cutover' | 'end' | 'high-water' | 'page-budget';
 }
 
@@ -85,20 +88,35 @@ export class TwitterApiIoError extends SourceHttpError {
 	}
 }
 
+const TWITTER_API_IO_PAGE_SIZE = 20;
+const PHOTO_PAGE_TIMEOUT_MS = 2_500;
+const MAX_PHOTO_PAGE_FETCHES_PER_BATCH = 3;
+
+interface PhotoFetchBudget {
+	remaining: number;
+}
+
 export async function fetchTwitterApiIoBatch(
 	source: TwitterApiIoUserAdapterConfig,
 	options: IngestionOptions,
 	request: TwitterApiIoFetchRequest,
 ): Promise<TwitterApiIoBatch> {
 	const items: CanonicalItem[] = [];
+	const photoBudget: PhotoFetchBudget = { remaining: MAX_PHOTO_PAGE_FETCHES_PER_BATCH };
 	const startedFromBeginning = request.cursor === null;
 	const seenCursors = new Set<string>([request.cursor ?? '']);
 	let cursor = request.cursor ?? '';
 	let newestExternalId: string | null = null;
 	let nextCursor: string | null = null;
+	let requestCount = 0;
+	let resourceCount = 0;
+	let billableUnitCount = 0;
 
 	for (let pageNumber = 0; pageNumber < source.maxPages; pageNumber += 1) {
 		const page = await fetchPage(source, options, cursor);
+		requestCount += 1;
+		resourceCount += page.tweets.length;
+		billableUnitCount += Math.max(1, page.tweets.length);
 		if (startedFromBeginning && pageNumber === 0) {
 			const newestTweetId = page.tweets
 				.map((tweet) => stringValue(tweet.id))
@@ -114,6 +132,9 @@ export async function fetchTwitterApiIoBatch(
 					items,
 					newestExternalId,
 					nextCursor: null,
+					requestCount,
+					resourceCount,
+					billableUnitCount,
 					stopReason: 'high-water',
 				};
 			}
@@ -125,11 +146,14 @@ export async function fetchTwitterApiIoBatch(
 					items,
 					newestExternalId,
 					nextCursor: null,
+					requestCount,
+					resourceCount,
+					billableUnitCount,
 					stopReason: 'cutover',
 				};
 			}
 
-			items.push(...await normalizeTweet(tweet, source.userName, options));
+			items.push(...await normalizeTweet(tweet, source.userName, options, photoBudget));
 		}
 
 		if (!page.has_next_page) {
@@ -138,6 +162,9 @@ export async function fetchTwitterApiIoBatch(
 				items,
 				newestExternalId,
 				nextCursor: null,
+				requestCount,
+				resourceCount,
+				billableUnitCount,
 				stopReason: 'end',
 			};
 		}
@@ -151,6 +178,19 @@ export async function fetchTwitterApiIoBatch(
 		seenCursors.add(page.next_cursor);
 		cursor = page.next_cursor;
 		nextCursor = page.next_cursor;
+
+		if (items.length > 0 && items.length + TWITTER_API_IO_PAGE_SIZE > options.maxItemsPerSource) {
+			return {
+				completed: false,
+				items,
+				newestExternalId,
+				nextCursor,
+				requestCount,
+				resourceCount,
+				billableUnitCount,
+				stopReason: 'page-budget',
+			};
+		}
 	}
 
 	return {
@@ -158,6 +198,9 @@ export async function fetchTwitterApiIoBatch(
 		items,
 		newestExternalId,
 		nextCursor,
+		requestCount,
+		resourceCount,
+		billableUnitCount,
 		stopReason: 'page-budget',
 	};
 }
@@ -178,6 +221,7 @@ export async function fetchTwitterApiIoSearchBatch(
 		? `twitter-search-time:${endAt}`
 		: null;
 	const items: CanonicalItem[] = [];
+	const photoBudget: PhotoFetchBudget = { remaining: MAX_PHOTO_PAGE_FETCHES_PER_BATCH };
 	const seenCursors = new Set<string>([cursor]);
 
 	for (let pageNumber = 0; pageNumber < source.maxPages; pageNumber += 1) {
@@ -187,7 +231,7 @@ export async function fetchTwitterApiIoSearchBatch(
 		billableUnitCount += Math.max(1, page.tweets.length);
 		for (const tweet of page.tweets) {
 			if (!tweetMatchesSearchSource(tweet, source)) continue;
-			items.push(...await normalizeTweet(tweet, null, options));
+			items.push(...await normalizeTweet(tweet, null, options, photoBudget));
 		}
 
 		if (!page.has_next_page) {
@@ -210,6 +254,19 @@ export async function fetchTwitterApiIoSearchBatch(
 		}
 		seenCursors.add(page.next_cursor);
 		cursor = page.next_cursor;
+
+		if (items.length > 0 && items.length + TWITTER_API_IO_PAGE_SIZE > options.maxItemsPerSource) {
+			return {
+				completed: false,
+				items,
+				newestExternalId,
+				nextCursor: encodeSearchCursor({ endAt, startAt, token: cursor }),
+				requestCount,
+				resourceCount,
+				billableUnitCount,
+				stopReason: 'page-budget',
+			};
+		}
 	}
 
 	return {
@@ -332,6 +389,7 @@ async function normalizeTweet(
 	tweet: TwitterApiIoTweet,
 	fallbackUserName: string | null,
 	options: IngestionOptions,
+	photoBudget: PhotoFetchBudget,
 ): Promise<CanonicalItem[]> {
 	const id = stringValue(tweet.id);
 	if (!id) {
@@ -358,7 +416,7 @@ async function normalizeTweet(
 	const link = canonicalTweetLink(rawLink);
 	const externalId = `twitter:${id}`;
 	const photo = extractTweetPhoto(tweet)
-		?? await fetchTweetPhotoPage(tweet, id, options);
+		?? await fetchTweetPhotoPage(tweet, id, options, photoBudget);
 	const text = stringValue(tweet.text);
 
 	return [{
@@ -428,8 +486,12 @@ async function fetchTweetPhotoPage(
 	tweet: TwitterApiIoTweet,
 	tweetId: string,
 	options: IngestionOptions,
+	photoBudget: PhotoFetchBudget,
 ): Promise<TweetPhoto | null> {
+	if (photoBudget.remaining <= 0) return null;
+	const timeoutMs = Math.min(options.feedTimeoutMs, PHOTO_PAGE_TIMEOUT_MS);
 	for (const entity of objectList(objectValue(tweet.entities)?.urls)) {
+		if (photoBudget.remaining <= 0) break;
 		const pageUrl = twitterPhotoPageUrl(
 			entity.expanded_url,
 			entity.expandedUrl,
@@ -437,12 +499,13 @@ async function fetchTweetPhotoPage(
 			entity.unwoundUrl,
 		);
 		if (!pageUrl) continue;
+		photoBudget.remaining -= 1;
 
 		try {
 			const response = await fetch(pageUrl, {
 				headers: { accept: 'text/html,application/xhtml+xml' },
 				redirect: 'follow',
-				signal: AbortSignal.timeout(options.feedTimeoutMs),
+				signal: AbortSignal.timeout(timeoutMs),
 			});
 			if (!response.ok) {
 				await response.body?.cancel();
@@ -536,11 +599,13 @@ function extractTweetPhoto(tweet: TwitterApiIoTweet): TweetPhoto | null {
 	for (const container of mediaContainers) {
 		for (const media of objectList(container)) {
 			const mediaType = stringValue(media.type)?.toLowerCase();
-			if (mediaType && mediaType !== 'photo') continue;
+			if (mediaType && !['photo', 'video', 'animated_gif'].includes(mediaType)) continue;
 
 			const imageUrl = normalizeMediaUrl(
 				media.media_url_https,
 				media.mediaUrlHttps,
+				media.preview_image_url,
+				media.previewImageUrl,
 				media.media_url,
 				media.mediaUrl,
 			);

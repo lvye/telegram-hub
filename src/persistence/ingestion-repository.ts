@@ -1,13 +1,23 @@
 import type { CanonicalItem, ProviderUsage } from '../domain/ingestion';
-import type { SourceHttpCacheStore } from '../ingestion/source-http-cache';
 import type {
-	TwitterApiIoCheckpoint,
-	TwitterApiIoCheckpointProgress,
-} from '../ingestion/twitter-api-checkpoint';
+	SourceCursorCheckpoint,
+	SourceCursorCheckpointProgress,
+} from '../ingestion/source-cursor-checkpoint';
+import type { SourceHttpCacheStore } from '../ingestion/source-http-cache';
 
 export interface ResolvedItemCandidate {
 	externalId: string;
 	itemId: number;
+}
+
+export interface RouteNewItemsTarget {
+	destinationKey: string;
+	items: CanonicalItem[];
+}
+
+export interface RouteExistingItemsTarget {
+	destinationKey: string;
+	candidates: ResolvedItemCandidate[];
 }
 
 export interface IngestionRepository extends SourceHttpCacheStore {
@@ -28,13 +38,13 @@ export interface IngestionRepository extends SourceHttpCacheStore {
 	): Promise<ResolvedItemCandidate[]>;
 	upsertItems(
 		identityNamespace: string,
-		destinationKey: string,
+		destination: string | readonly RouteNewItemsTarget[],
 		items: CanonicalItem[],
 		now?: number,
 		sourceId?: string,
-	): Promise<void>;
+	): Promise<number>;
 	observeAndEnsureDeliveries(
-		destinationKey: string,
+		destination: string | readonly RouteExistingItemsTarget[],
 		candidates: ResolvedItemCandidate[],
 		now?: number,
 		sourceId?: string,
@@ -45,12 +55,12 @@ export interface IngestionRepository extends SourceHttpCacheStore {
 		fallbackInitializedAt: number,
 		overlapSeconds?: number,
 		bootstrapUserName?: string | null,
-	): Promise<TwitterApiIoCheckpoint>;
+	): Promise<SourceCursorCheckpoint>;
 	updateSourceIngestionProgress(
 		identityNamespace: string,
 		checkpointKey: string,
-		previous: TwitterApiIoCheckpoint,
-		progress: TwitterApiIoCheckpointProgress,
+		previous: SourceCursorCheckpoint,
+		progress: SourceCursorCheckpointProgress,
 		now?: number,
 	): Promise<void>;
 }

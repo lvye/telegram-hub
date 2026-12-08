@@ -78,8 +78,9 @@ describe('X official API client', () => {
 		const url = new URL(request!.url);
 		expect(url.pathname).toBe('/2/users/4398626122/tweets');
 		expect(url.searchParams.get('since_id')).toBe('199');
+		expect(url.searchParams.get('start_time')).toBeNull();
 		expect(url.searchParams.get('exclude')).toBe('replies');
-		expect(url.searchParams.get('max_results')).toBe('100');
+		expect(url.searchParams.get('max_results')).toBe('50');
 		expect(url.searchParams.get('tweet.fields')).toBe('attachments,created_at,note_tweet');
 		expect(batch).toMatchObject({ requestCount: 1, resourceCount: 1 });
 		expect(batch.items).toEqual([{
@@ -178,9 +179,50 @@ describe('X official API client', () => {
 		expect(metadata.getMetadata).toHaveBeenLastCalledWith(CONFIG.providerStateKey);
 		expect(fetchBatch).toHaveBeenLastCalledWith(CONFIG, '4398626122', OPTIONS, {
 			cursor: null,
+			minimumPublishedAt: CONFIG.initializationAt,
 			sinceExternalId: 'twitter:199',
 		});
 		expect(cachedBatch.telemetry.usage?.map((usage) => usage.operationKey))
 			.toEqual(['post.timeline.read']);
+	});
+
+	it('sends start_time on bootstrap without since_id and pauses pagination at maxItemsPerSource', async () => {
+		let request: Request | null = null;
+		vi.mocked(globalThis.fetch).mockImplementationOnce(async (input, init) => {
+			request = new Request(input, init);
+			return Response.json({
+				data: Array.from({ length: 5 }, (_, index) => ({
+					id: String(100 - index),
+					text: `post ${index}`,
+					created_at: '2026-08-23T12:00:00.000Z',
+				})),
+				meta: { next_token: 'next-cursor-token' },
+			});
+		});
+
+		const batch = await fetchXOfficialBatch(
+			{ ...CONFIG, maxPages: 3 },
+			'4398626122',
+			{ ...OPTIONS, maxItemsPerSource: 5 },
+			{
+				cursor: null,
+				minimumPublishedAt: 1_787_500_000,
+				sinceExternalId: null,
+			},
+		);
+
+		const url = new URL(request!.url);
+		expect(url.searchParams.get('since_id')).toBeNull();
+		expect(url.searchParams.get('start_time')).toBe(new Date(1_787_500_000 * 1_000).toISOString());
+		expect(url.searchParams.get('max_results')).toBe('5');
+		expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+		expect(batch).toMatchObject({
+			completed: false,
+			newestExternalId: 'twitter:100',
+			nextCursor: 'next-cursor-token',
+			requestCount: 1,
+			resourceCount: 5,
+			stopReason: 'page-budget',
+		});
 	});
 });

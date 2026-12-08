@@ -243,4 +243,20 @@ it('uses bounded point lookups and partial indexes for hot paths', async () => {
 	expect(compactionDetails.every((detail) => (
 		!detail.includes('SCAN message_deliveries')
 	))).toBe(true);
+
+	const observationRetentionPlan = await env.SCHEMA_DB.prepare(`
+		EXPLAIN QUERY PLAN
+		DELETE FROM item_observations
+		WHERE last_observed_at <= ?
+			AND NOT EXISTS (
+				SELECT 1
+				FROM message_deliveries
+				WHERE message_deliveries.item_id = item_observations.item_id
+					AND message_deliveries.state NOT IN ('sent', 'dead', 'blocked')
+			)
+	`).bind(1_783_760_000).all<{ detail: string }>();
+	const observationDetails = observationRetentionPlan.results.map(({ detail }) => detail);
+	expect(observationDetails.some((detail) => (
+		detail.includes('idx_item_observations_last_observed')
+	))).toBe(true);
 });

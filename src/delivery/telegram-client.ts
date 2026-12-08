@@ -30,10 +30,12 @@ export class TelegramClient {
 		message: string,
 		parseMode: TelegramParseMode,
 		linkPreviewUrl: string | null = null,
+		messageThreadId: number | null = null,
 	): Promise<TelegramSendResult> {
 		const previewUrl = safeHttpUrl(linkPreviewUrl);
 		return this.request('sendMessage', {
 			chat_id: chatId,
+			...(messageThreadId ? { message_thread_id: messageThreadId } : {}),
 			text: limitTelegramHtml(message, TELEGRAM_MESSAGE_MAX_LENGTH),
 			parse_mode: parseMode,
 			...(previewUrl ? { link_preview_options: { url: previewUrl } } : {}),
@@ -45,9 +47,11 @@ export class TelegramClient {
 		photo: string,
 		caption: string,
 		parseMode: TelegramParseMode,
+		messageThreadId: number | null = null,
 	): Promise<TelegramSendResult> {
 		return this.request('sendPhoto', {
 			chat_id: chatId,
+			...(messageThreadId ? { message_thread_id: messageThreadId } : {}),
 			photo,
 			caption: limitTelegramHtml(caption, TELEGRAM_CAPTION_MAX_LENGTH),
 			parse_mode: parseMode,

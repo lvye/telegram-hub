@@ -71,6 +71,26 @@ test('fails after the bounded retry budget', async () => {
 	}), /Deployment smoke test failed after 2 attempts/);
 });
 
+test('sends bearer authorization only to the readiness endpoint when configured', async () => {
+	const observedAuth = new Map();
+	await smokeHealth({
+		baseUrl: 'https://worker.example',
+		expectedVersionTag: 'expected-sha',
+		readinessToken: ' secret-readiness-token ',
+		fetchImpl: async (url, init) => {
+			const path = new URL(url).pathname;
+			const headers = new Headers(init?.headers);
+			observedAuth.set(path, headers.get('authorization'));
+			return Response.json(path === '/health/ready' ? READY_PAYLOAD : HEALTHY_PAYLOAD);
+		},
+		delayImpl: async () => undefined,
+		logger: silentLogger(),
+	});
+
+	assert.equal(observedAuth.get('/health'), null);
+	assert.equal(observedAuth.get('/health/ready'), 'Bearer secret-readiness-token');
+});
+
 function silentLogger() {
 	return { warn() {} };
 }

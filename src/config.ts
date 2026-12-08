@@ -11,6 +11,7 @@ export type IdentityStrategy = 'external-id' | 'twitter-status-url';
 export interface DeliveryDestinationConfig {
 	destinationKey: string;
 	chatId: string;
+	messageThreadId?: number | null;
 	parseMode: TelegramParseMode;
 	messageFormat: MessageFormat;
 }
@@ -165,6 +166,96 @@ export function findDestination(
 	return config.destinations.find((destination) => (
 		normalizeDestinationKey(destination.destinationKey) === normalizeDestinationKey(destinationKey)
 	)) ?? null;
+}
+
+export function resolveDestinationConfig(
+	config: AppConfig,
+	env: Partial<Record<string, unknown>>,
+	input: {
+		destinationKey: string;
+		configJson?: string | null;
+		secretRef?: string | null;
+	},
+): DeliveryDestinationConfig | null {
+	const fallback = findDestination(config, input.destinationKey);
+	const stored = parseStoredDestinationConfig(input.configJson);
+	const secretChatId = resolveSecretChatId(env, input.secretRef);
+	const chatId = stored.chatId ?? secretChatId ?? fallback?.chatId ?? null;
+	if (!chatId) return null;
+
+	return {
+		destinationKey: fallback?.destinationKey ?? input.destinationKey,
+		chatId,
+		...(stored.messageThreadId !== null ? { messageThreadId: stored.messageThreadId } : (
+			fallback?.messageThreadId ? { messageThreadId: fallback.messageThreadId } : {}
+		)),
+		parseMode: stored.parseMode ?? fallback?.parseMode ?? 'HTML',
+		messageFormat: stored.messageFormat ?? fallback?.messageFormat ?? 'article',
+	};
+}
+
+interface StoredDestinationFields {
+	chatId: string | null;
+	messageThreadId: number | null;
+	parseMode: TelegramParseMode | null;
+	messageFormat: MessageFormat | null;
+}
+
+function parseStoredDestinationConfig(configJson: string | null | undefined): StoredDestinationFields {
+	if (!configJson?.trim()) {
+		return { chatId: null, messageThreadId: null, parseMode: null, messageFormat: null };
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(configJson);
+	} catch {
+		throw new Error('Destination config_json must be valid JSON');
+	}
+	if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+		throw new Error('Destination config_json must be an object');
+	}
+	const record = parsed as Record<string, unknown>;
+	const rawChatId = record.chatId ?? record.chat_id;
+	const chatId = typeof rawChatId === 'string' && rawChatId.trim()
+		? rawChatId.trim()
+		: typeof rawChatId === 'number' && Number.isSafeInteger(rawChatId)
+			? String(rawChatId)
+			: null;
+	const rawThreadId = record.messageThreadId ?? record.message_thread_id;
+	let messageThreadId: number | null = null;
+	if (rawThreadId !== undefined && rawThreadId !== null) {
+		if (typeof rawThreadId !== 'number' || !Number.isSafeInteger(rawThreadId) || rawThreadId <= 0) {
+			throw new Error('Destination messageThreadId must be a positive integer');
+		}
+		messageThreadId = rawThreadId;
+	}
+	const rawParseMode = record.parseMode ?? record.parse_mode;
+	let parseMode: TelegramParseMode | null = null;
+	if (rawParseMode !== undefined && rawParseMode !== null) {
+		if (rawParseMode !== 'HTML') {
+			throw new Error(`Unsupported destination parseMode: ${JSON.stringify(rawParseMode)}`);
+		}
+		parseMode = 'HTML';
+	}
+	const rawFormat = record.messageFormat ?? record.message_format;
+	let messageFormat: MessageFormat | null = null;
+	if (rawFormat !== undefined && rawFormat !== null) {
+		if (rawFormat !== 'article' && rawFormat !== 'twitter') {
+			throw new Error(`Unsupported destination messageFormat: ${JSON.stringify(rawFormat)}`);
+		}
+		messageFormat = rawFormat;
+	}
+	return { chatId, messageThreadId, parseMode, messageFormat };
+}
+
+function resolveSecretChatId(
+	env: Partial<Record<string, unknown>>,
+	secretRef: string | null | undefined,
+): string | null {
+	const name = secretRef?.trim();
+	if (!name) return null;
+	const value = env[name];
+	return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
 export function normalizeDestinationKey(value: string): string {

@@ -47,9 +47,31 @@ export function validateSourceDefinition(source: SourceDefinition): void {
 	assertNonEmpty(source.adapterKey, 'adapterKey');
 	assertNonEmpty(source.identityNamespace, 'identityNamespace');
 	assertNonEmpty(source.destinationKey, 'destinationKey');
+	if (source.routes !== undefined) {
+		if (source.routes.length === 0) {
+			throw new Error(`Source ${source.sourceId} routes must not be empty`);
+		}
+		const seenDestinations = new Set<string>();
+		for (const route of source.routes) {
+			assertNonEmpty(route.destinationKey, 'route destinationKey');
+			const normalized = route.destinationKey.trim().toLowerCase().replaceAll('_', '-');
+			if (seenDestinations.has(normalized)) {
+				throw new Error(`Duplicate route destination ${route.destinationKey} for source ${source.sourceId}`);
+			}
+			seenDestinations.add(normalized);
+		}
+	}
 	if (!Number.isInteger(source.pollEveryMinutes) || source.pollEveryMinutes <= 0) {
 		throw new Error(
 			`Source ${source.sourceId} pollEveryMinutes must be a positive integer`,
+		);
+	}
+	if (
+		source.maxPollEveryMinutes !== undefined
+		&& (!Number.isInteger(source.maxPollEveryMinutes) || source.maxPollEveryMinutes < source.pollEveryMinutes)
+	) {
+		throw new Error(
+			`Source ${source.sourceId} maxPollEveryMinutes must be an integer >= pollEveryMinutes`,
 		);
 	}
 }

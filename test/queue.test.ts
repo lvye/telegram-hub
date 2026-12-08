@@ -202,6 +202,68 @@ describe('delivery queue consumer', () => {
 		}, { timeout: 2_000, interval: 20 });
 		expect(globalThis.fetch).toHaveBeenCalledTimes(1);
 	});
+
+	it('delivers to a D1-configured destination with messageThreadId and runs distinct chats concurrently', async () => {
+		await env.DB.prepare(`
+			INSERT INTO destinations (
+				destination_key, provider_key, adapter_key, status,
+				config_json, created_at, updated_at
+			) VALUES ('telegram:ai-topic', 'telegram', 'telegram.bot', 'active', ?, 1700000000, 1700000000)
+		`).bind(JSON.stringify({
+			chatId: '-100777888',
+			messageThreadId: 42,
+			messageFormat: 'twitter',
+		})).run();
+		await repository.upsertItems('rss:it-home', 'telegram:IT_HOME', [
+			{ ...ITEM, externalId: 'slow-chat-item' },
+		]);
+		await repository.upsertItems('twitter:status', 'telegram:ai-topic', [
+			{ ...ITEM, externalId: 'fast-topic-item', author: '@OpenAI' },
+		]);
+		const [slowId, fastId] = await repository.claimDispatchable();
+
+		const callOrder: string[] = [];
+		let releaseSlow!: () => void;
+		const slowGate = new Promise<void>((resolve) => {
+			releaseSlow = resolve;
+		});
+		vi.mocked(globalThis.fetch).mockImplementation(async (_input, init) => {
+			const payload = JSON.parse(String(init?.body)) as { chat_id: string; message_thread_id?: number };
+			callOrder.push(`start:${payload.chat_id}:${payload.message_thread_id ?? 'none'}`);
+			if (payload.chat_id === 'test-it-home-chat') {
+				await slowGate;
+			} else {
+				releaseSlow();
+			}
+			callOrder.push(`done:${payload.chat_id}`);
+			return Response.json({ ok: true, result: { message_id: 321 } });
+		});
+
+		const batch = createMessageBatch<DeliveryJob>('telegram-delivery', [
+			{
+				id: 'msg-slow',
+				timestamp: new Date('2026-07-10T00:00:00Z'),
+				attempts: 1,
+				body: { version: 1, deliveryId: slowId },
+			},
+			{
+				id: 'msg-fast',
+				timestamp: new Date('2026-07-10T00:00:00Z'),
+				attempts: 1,
+				body: { version: 1, deliveryId: fastId },
+			},
+		]);
+		const ctx = createExecutionContext();
+		await worker.queue(batch, env);
+		const result = await getQueueResult(batch, ctx);
+
+		expect(result.explicitAcks.sort()).toEqual(['msg-fast', 'msg-slow']);
+		// Fast chat finished and released slowGate without being head-of-line blocked by slow chat.
+		expect(callOrder[0]).toBe('start:test-it-home-chat:none');
+		expect(callOrder[1]).toBe('start:-100777888:42');
+		expect(callOrder[2]).toBe('done:-100777888');
+		expect(callOrder[3]).toBe('done:test-it-home-chat');
+	});
 });
 
 async function seedDelivery(

@@ -17,7 +17,7 @@ export interface DeliveryDestinationConfig {
 	messageFormat: MessageFormat;
 }
 
-export interface RssSourceAdapterConfig { url: string; parser: ParserName; identityStrategy: IdentityStrategy; }
+export interface RssSourceAdapterConfig { url: string; parser: ParserName; identityStrategy: IdentityStrategy; bypassCdnCache?: boolean; }
 export interface NitterUserAdapterConfig { feedUrl: string; userName: string; includeReplies: boolean; providerStateKey: string; initializationAt: number; }
 
 export interface TwitterApiIoUserAdapterConfig {

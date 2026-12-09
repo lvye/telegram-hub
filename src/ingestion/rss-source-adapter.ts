@@ -51,7 +51,13 @@ export function decodeRssSourceAdapterConfig(config: unknown): RssSourceAdapterC
 	if (config.identityStrategy !== 'external-id' && config.identityStrategy !== 'twitter-status-url') {
 		throw new Error('RSS adapter identityStrategy is invalid');
 	}
-	return { url, parser: config.parser, identityStrategy: config.identityStrategy };
+	if (config.bypassCdnCache !== undefined && typeof config.bypassCdnCache !== 'boolean') {
+		throw new Error('RSS adapter bypassCdnCache must be boolean');
+	}
+	return {
+		url, parser: config.parser, identityStrategy: config.identityStrategy,
+		...(config.bypassCdnCache !== undefined ? { bypassCdnCache: config.bypassCdnCache } : {}),
+	};
 }
 
 export async function loadRssCanonicalItems(
@@ -68,7 +74,22 @@ export async function loadRssFeed(
 	if (requestOptions.conditional?.etag) headers.set('if-none-match', requestOptions.conditional.etag);
 	if (requestOptions.conditional?.lastModified) headers.set('if-modified-since', requestOptions.conditional.lastModified);
 
-	const response = await (requestOptions.fetchImpl ?? fetch)(config.url, { headers, signal: AbortSignal.timeout(options.feedTimeoutMs) });
+	const bypassCache = config.bypassCdnCache ?? isItHomeHost(config.url);
+	if (bypassCache) {
+		headers.set('cache-control', 'no-cache');
+		headers.set('pragma', 'no-cache');
+	}
+	const doFetch = requestOptions.fetchImpl ?? fetch;
+	const baseInit: RequestInit = {
+		headers,
+		signal: AbortSignal.timeout(options.feedTimeoutMs),
+		...(bypassCache ? { cache: 'no-store', cf: { cacheEverything: false, cacheTtl: 0 } } : {}),
+	};
+	let response = await doFetch(config.url, bypassCache ? { ...baseInit, method: 'POST' } : baseInit);
+	if (bypassCache && (response.status === 400 || response.status === 403 || response.status === 405 || response.status === 501)) {
+		await response.body?.cancel();
+		response = await doFetch(config.url, { ...baseInit, signal: AbortSignal.timeout(options.feedTimeoutMs) });
+	}
 	if (response.status === 304) {
 		await response.body?.cancel();
 		return { notModified: true, items: [], validators: requestOptions.conditional ?? { etag: null, lastModified: null } };
@@ -84,6 +105,15 @@ export async function loadRssFeed(
 		items: await Promise.all(parsed.map((item) => normalizeRssItem(item, identityNamespace, config))),
 		validators: { etag: response.headers.get('etag'), lastModified: response.headers.get('last-modified') },
 	};
+}
+
+function isItHomeHost(rawUrl: string): boolean {
+	try {
+		const host = new URL(rawUrl).hostname.toLowerCase();
+		return host === 'ithome.com' || host.endsWith('.ithome.com');
+	} catch {
+		return false;
+	}
 }
 
 async function normalizeRssItem(item: ParsedFeedItem, identityNamespace: string, config: Pick<RssSourceAdapterConfig, 'identityStrategy' | 'parser'>): Promise<CanonicalItem> {

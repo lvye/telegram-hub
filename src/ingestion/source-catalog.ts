@@ -72,7 +72,9 @@ export class D1SourceCatalog implements SourceCatalog {
 		};
 
 		if (row.adapter_key === RSS_SOURCE_ADAPTER_KEY) {
-			return { ...base, config: { url: requiredString(stored.url, 'url', prefix), parser: requiredString(stored.parser, 'parser', prefix), identityStrategy: requiredString(stored.identityStrategy, 'identityStrategy', prefix) } as RssSourceAdapterConfig };
+			const rawBypass = stored.bypassCdnCache ?? stored.bypass_cdn_cache;
+			const bypassCdnCache = rawBypass === undefined || rawBypass === null ? undefined : requiredBool(rawBypass, 'bypassCdnCache', prefix);
+			return { ...base, config: { url: requiredString(stored.url, 'url', prefix), parser: requiredString(stored.parser, 'parser', prefix), identityStrategy: requiredString(stored.identityStrategy, 'identityStrategy', prefix), ...(bypassCdnCache !== undefined ? { bypassCdnCache } : {}) } as RssSourceAdapterConfig };
 		}
 		if (row.adapter_key === NITTER_USER_ADAPTER_KEY) {
 			const userName = requiredString(stored.userName, 'userName', prefix);

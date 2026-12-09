@@ -121,17 +121,18 @@ export class SourceRuntimeStateRepository {
 		return row?.count ?? 0;
 	}
 
-	async markSucceeded(sourceId: string, leaseToken: string, nextRunAt: number, now: number, options?: { hadActivity?: boolean; basePollSeconds?: number; maxPollSeconds?: number }): Promise<boolean> {
+	async markSucceeded(sourceId: string, leaseToken: string, nextRunAt: number, now: number, options?: { anchorAt?: number; hadActivity?: boolean; basePollSeconds?: number; maxPollSeconds?: number }): Promise<boolean> {
 		const hadActivity = options?.hadActivity ?? true;
-		const basePollSeconds = options?.basePollSeconds ?? Math.max(1, nextRunAt - now);
+		const anchor = options?.anchorAt ?? now;
+		const basePollSeconds = options?.basePollSeconds ?? Math.max(1, nextRunAt - anchor);
 		const maxPollSeconds = Math.max(basePollSeconds, options?.maxPollSeconds ?? basePollSeconds);
 		const adaptive = !hadActivity && maxPollSeconds > basePollSeconds ? 1 : 0;
 		const res = await this.db.prepare(`UPDATE source_connector_state
-			SET state = 'idle', next_run_at = CASE WHEN ? = 0 OR idle_count < 2 THEN ? ELSE ? + MIN(?, ? * (1 << MIN(10, idle_count - 1))) END,
+			SET state = 'idle', next_run_at = CASE WHEN ? = 0 OR idle_count < 2 THEN ? ELSE MAX(?, ? + MIN(?, ? * (1 << MIN(10, idle_count - 1)))) END,
 				claim_token = NULL, claimed_at = NULL, claim_expires_at = NULL, failure_count = 0,
 				idle_count = CASE WHEN ? = 1 THEN 0 ELSE idle_count + 1 END, last_success_at = ?, last_error_code = NULL, last_error = NULL, updated_at = ?
 			WHERE connector_id = (SELECT id FROM source_connectors WHERE connector_key = ?) AND state = 'running' AND claim_token = ?`)
-			.bind(adaptive, nextRunAt, now, maxPollSeconds, basePollSeconds, hadActivity ? 1 : 0, now, now, sourceId, leaseToken).run();
+			.bind(adaptive, nextRunAt, now, anchor, maxPollSeconds, basePollSeconds, hadActivity ? 1 : 0, now, now, sourceId, leaseToken).run();
 		return (res.meta.changes ?? 0) === 1;
 	}
 

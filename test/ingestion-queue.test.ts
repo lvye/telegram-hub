@@ -263,6 +263,33 @@ describe('ingestion queue consumer', () => {
 		expect(counts).toEqual({ items: 1 });
 	});
 
+	it('bypasses overseas CDN cache via POST for ithome.com and falls back to GET on 405, keeping 60s schedule phase-aligned', async () => {
+		const job = await claimedJob();
+		// Simulate queue consumer finishing 3 seconds after Cron scheduledAt (:40 -> :43).
+		vi.spyOn(Date, 'now').mockReturnValue((NOW + 3) * 1_000);
+		const methods: Array<{ cacheControl: string | null; method: string }> = [];
+		vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+			const req = new Request(input, init);
+			methods.push({ method: req.method, cacheControl: req.headers.get('cache-control') });
+			if (req.method === 'POST') return new Response('not allowed', { status: 405 });
+			return rss('realtime-ithome-guid');
+		});
+
+		const { result } = await dispatch(job);
+
+		expect(result.explicitAcks).toEqual(['ingestion-message-1']);
+		expect(methods).toEqual([
+			{ method: 'POST', cacheControl: 'no-cache' },
+			{ method: 'GET', cacheControl: 'no-cache' },
+		]);
+		// nextPollAt stays anchored to job.scheduledAt + 60 (NOW + 60) rather than drifting to NOW + 63.
+		expect(await runtime.get(SOURCE_ID)).toMatchObject({
+			status: 'idle',
+			lastSuccessAt: NOW + 3,
+			nextPollAt: NOW + 60,
+		});
+	});
+
 	async function deliveryState(canonicalId: string): Promise<{ status: string } | null> {
 		return env.DB.prepare(`
 			SELECT message_deliveries.state AS status

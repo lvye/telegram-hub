@@ -22,17 +22,17 @@
     "ts:check": "tsc --noEmit"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "^1.4.10",
-    "@types/node": "^26.6.6",
-    "oxlint": "^1.90.0",
-    "oxlint-tsgolint": "^7.0.2005",
+    "@cloudflare/vitest-plugin": "^1.11.1",
+    "@types/node": "^26.6.11",
+    "oxlint": "^1.97.0",
+    "oxlint-tsgolint": "^7.0.2009",
     "typescript": "^7.0.2",
-    "vitest": "^5.0.5",
-    "wrangler": "^4.155.0"
+    "vitest": "^5.1.2",
+    "wrangler": "^4.172.1"
   },
   "dependencies": {
     "domhandler": "^6.0.1",
-    "fast-xml-parser": "^5.11.2",
+    "fast-xml-parser": "^5.12.1",
     "htmlparser2": "^12.0.0"
   }
 }

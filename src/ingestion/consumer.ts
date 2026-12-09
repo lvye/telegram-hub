@@ -109,7 +109,9 @@ export async function consumeIngestionBatch(batch: MessageBatch<IngestionJob>, e
 			const basePollSeconds = source.pollEveryMinutes * 60;
 			const maxPollSeconds = (source.maxPollEveryMinutes ?? source.pollEveryMinutes) * 60;
 			const hadActivity = result.discovered > 0 || result.routedExisting > 0 || result.paginationComplete === false;
-			if (!await runtime.markSucceeded(job.sourceId, leaseToken, now + basePollSeconds, now, { hadActivity, basePollSeconds, maxPollSeconds })) {
+			const anchorAt = job.scheduledAt > 0 && now >= job.scheduledAt && now - job.scheduledAt < basePollSeconds ? job.scheduledAt : now;
+			const nextRunAt = Math.max(now, anchorAt + basePollSeconds);
+			if (!await runtime.markSucceeded(job.sourceId, leaseToken, nextRunAt, now, { anchorAt, hadActivity, basePollSeconds, maxPollSeconds })) {
 				throw new Error(`Lost source runtime lease for ${job.sourceId}`);
 			}
 			readyDeliveries += result.deliveriesCreated;

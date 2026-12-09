@@ -83,7 +83,7 @@ export async function loadRssFeed(
 	const baseInit: RequestInit = {
 		headers,
 		signal: AbortSignal.timeout(options.feedTimeoutMs),
-		...(bypassCache ? { cache: 'no-store', cf: { cacheEverything: false, cacheTtl: 0 } } : {}),
+		...(bypassCache ? { cache: 'no-store' } : {}),
 	};
 	let response = await doFetch(config.url, bypassCache ? { ...baseInit, method: 'POST' } : baseInit);
 	if (bypassCache && (response.status === 400 || response.status === 403 || response.status === 405 || response.status === 501)) {

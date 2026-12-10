@@ -1,3 +1,0 @@
-# Wrangler owns this generated file byte-for-byte; modifying its whitespace
-# would make `wrangler types --check` report a stale artifact.
-worker-configuration.d.ts -whitespace linguist-generated=true

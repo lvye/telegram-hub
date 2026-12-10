@@ -1,6 +1,8 @@
-import { env } from 'cloudflare:workers';
+import { env as workerEnv } from 'cloudflare:workers';
 import { applyD1Migrations } from 'cloudflare:test';
 import { expect, it } from 'vitest';
+
+const env = workerEnv as Cloudflare.Env & Required<Pick<Cloudflare.Env, 'SCHEMA_DB' | 'TEST_MIGRATIONS'>>;
 
 await applyD1Migrations(env.SCHEMA_DB, env.TEST_MIGRATIONS);
 

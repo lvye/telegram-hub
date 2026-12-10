@@ -31,12 +31,12 @@ The existing native queue cases in `ingestion-queue.test.ts` cover ingestion thr
 
 ## When manual local integration adds evidence
 
-Use Wrangler development only for requested manual reproduction or a runtime/configuration issue the existing tests cannot establish. Before executing Wrangler commands, consult the installed version's help and applicable Wrangler skill if available.
+Use `cf dev` development only for requested manual reproduction or a runtime/configuration issue the existing tests cannot establish. Before executing `cf` commands, consult the installed version's help and applicable `cf-cli` skill if available.
 
-- Use a scratch project/configuration with only fake credentials and task-owned state. Leave the user's `.dev.vars` and `.wrangler` state untouched; do not copy real secrets into a backup or temporary project. Exclude inherited credential environment variables too: a separate env file alone does not isolate the process environment.
-- Keep D1 commands local and point every stateful command at the same scratch persistence directory. Seed only synthetic topology from the current schema/fixtures; runtime source IDs are connector keys.
+- Use a scratch project/configuration with only fake credentials and task-owned state. Leave the user's `.dev.vars`, `.cloudflare`, and `.wrangler` state untouched; do not copy real secrets into a backup or temporary project. Exclude inherited credential environment variables too: a separate env file alone does not isolate the process environment.
+- Keep D1 commands local and point every stateful command at the same scratch persistence directory (`--persist-to`). Seed only synthetic topology from the current schema/fixtures; runtime source IDs are connector keys.
 - Verify outbound isolation before triggering ingestion. Local mode and fake Telegram tokens do not disable external HTTP. Use controlled upstream responses and an interceptable Telegram transport; if that transport cannot be isolated in the manual setup, use the native queue tests for delivery evidence.
-- Read `wrangler.jsonc` for bindings and secret declarations. Optional bindings can be filtered by Wrangler's `secrets.required`/`vars` configuration; check the installed behavior and declare needed fake bindings in the scratch configuration.
+- Read `cloudflare.config.ts` for bindings and secret declarations. Declare needed fake bindings in the scratch configuration.
 - Check `/health` for liveness and `/health/ready` for seeded-source readiness; test bearer authorization when `READINESS_TOKEN` is configured. Stop task-owned servers and retain only useful diagnostic evidence after the check.
 
 Assert persisted outcomes and observed requests. A Telegram 401/dead delivery proves a failure path, not successful delivery; logs or a fixed elapsed time alone do not prove the chain completed.

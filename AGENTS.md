@@ -15,7 +15,7 @@ Repository guidance for Telegram Hub, a TypeScript ES module Worker on Cloudflar
 | Area | Entry points and responsibility |
 | --- | --- |
 | Runtime | `src/worker.ts`: scheduled/queue handlers and GET `/health`, `/health/ready`. Keep its sole default export; ordinary helper exports break this entry module in workerd. |
-| Scheduling | `src/scheduling.ts`, `src/config.ts`, `wrangler.jsonc`: exact Cron expressions, stage cadence, queue names, bindings and limits. Keep these aligned. |
+| Scheduling | `src/scheduling.ts`, `src/config.ts`, `cloudflare.config.ts`: exact Cron expressions, stage cadence, queue names, bindings and limits. Keep these aligned. |
 | Ingestion | `src/ingestion/`: D1-backed catalog, adapter registry, RSS/Nitter/TwitterAPI.io/X adapters, queue dispatch and consumption. `ingestion-service.ts` persists canonical items and commits checkpoints; it does not send Telegram messages. |
 | Persistence | `src/persistence/delivery-repository.ts`: content, identities, deliveries and checkpoints. `source-runtime-state-repository.ts`: source queue claims, execution leases, adaptive polling and recovery. |
 | Delivery | `src/delivery/`: dispatch IDs, lease deliveries, format/revalidate Telegram HTML and send messages. Feed interpretation belongs in `src/parsers/`. |
@@ -47,9 +47,9 @@ Use npm and the committed lockfile. CI uses Node.js 26.14.0. `package.json` owns
 | Full CI gate | `npm run check` (binding type check → TypeScript → lint → workerd tests → smoke-script tests → dry bundle) |
 
 - Documentation-only edits need link/path/command consistency and `git diff --check`, not the runtime suite. Behavior changes need focused regression coverage plus applicable static checks. Broaden to `npm run check` for cross-cutting changes or requested CI/release validation.
-- Regenerate `worker-configuration.d.ts` when bindings/configuration require it; do not edit generated declarations manually. `npm run check` checks types without regenerating them.
+- Generate `.cloudflare/types/index.d.ts` via `npm run cf:types:generate` (`cf workers types` or `cf build`) when bindings/configuration change; do not edit generated declarations manually.
 - Tests use isolated D1/Queues with fake bindings from `vitest.config.ts`; `test/setup.ts` applies migrations and rejects unexpected global `fetch` calls. For native queue tests, construct mocked `Response` objects inside the fetch implementation because consumers run in separate request contexts.
-- Local development can call real external services. Preserve `.dev.vars` and existing `.wrangler` state; use the verify skill's isolation guidance before starting `npm run dev` for integration checks.
+- Local development can call real external services. Preserve `.dev.vars` and existing `.cloudflare` / `.wrangler` state; use the verify skill's isolation guidance before starting `npm run dev` for integration checks.
 
 ## Deployment boundaries
 

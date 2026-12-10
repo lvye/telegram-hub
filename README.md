@@ -31,7 +31,7 @@ Worker 仅保留只读的 `GET /health` 和 `GET /health/ready`。readiness 会�
 
 ## 设计特点
 
-- ES Module Worker + TypeScript，binding 类型由 `wrangler types` 生成
+- ES Module Worker + TypeScript，配置位于类型化的 `cloudflare.config.ts`，binding 类型由 `cf workers types` 生成
 - 同一个 Worker 同时处理 `scheduled()`、`queue()` 和只读 `fetch()`
 - Source Runtime 将 `sourceId`、adapter、identity namespace 和 destination 分离；Cron 直接在运行状态表中原子 claim 到期来源，Queue consumer 再通过 Catalog 点查单个来源并交给 adapter registry
 - `source_connector_state` 保存 provider-neutral 的 cadence、租约、连续失败和下次轮询状态；`source_connector_checkpoints` 保存 provider checkpoint
@@ -86,24 +86,24 @@ npm ci
 ### 2. 创建 Cloudflare 资源
 
 ```bash
-npx wrangler d1 create telegram-hub-prod
-npx wrangler queues create telegram-delivery
-npx wrangler queues create telegram-delivery-dlq
-npx wrangler queues create source-ingestion
-npx wrangler queues create source-ingestion-dlq
+npx cf d1 create --name telegram-hub-prod
+npx cf queues create --queue-name telegram-delivery
+npx cf queues create --queue-name telegram-delivery-dlq
+npx cf queues create --queue-name source-ingestion
+npx cf queues create --queue-name source-ingestion-dlq
 ```
 
-将 D1 命令返回的 `database_id` 写入 `wrangler.jsonc` 的唯一 `DB` binding。Queue 名称已经在配置中声明。
+将 D1 命令返回的 UUID 设置为环境变量 `CLOUDFLARE_D1_DATABASE_ID`（或在本地 `.env.local` 中配置，不要将真实数据库 ID 提交进 Git）；`cloudflare.config.ts` 会在构建与部署时读取它。Queue 名称已经在 `cloudflare.config.ts` 中声明。
 
 ### 3. 配置密钥
 
 ```bash
-npx wrangler secret put TELEGRAM_BOT_TOKEN
-npx wrangler secret put IT_HOME_CHAT_ID
-npx wrangler secret put TWITTER_CHAT_ID
+npx cf workers secrets update TELEGRAM_BOT_TOKEN --type secret_text
+npx cf workers secrets update IT_HOME_CHAT_ID --type secret_text
+npx cf workers secrets update TWITTER_CHAT_ID --type secret_text
 ```
 
-上述三个基础 binding 通过 `[secrets].required` 声明；缺失时部署会失败，而不是在 Cron 深层才报错。TwitterAPI.io key 和 X Bearer Token 都是可选的，仅在启用相应 connector 时读取。
+上述三个基础 binding 在 `cloudflare.config.ts` 中通过 `bindings.secret()` 声明；缺失时部署会失败，而不是在 Cron 深层才报错。TwitterAPI.io key 和 X Bearer Token 都是可选的，仅在启用相应 connector 时读取。
 
 ### Twitter provider 切换
 
@@ -121,12 +121,12 @@ provider 切换通过同时维护 active/paused connector 完成，所有 Twitte
 API key 只保存在 Worker secret；账号及 provider 配置由 D1 的 `sources`、`source_connectors` 维护：
 
 ```bash
-npx wrangler secret put TWITTERAPI_IO_API_KEY
+npx cf workers secrets update TWITTERAPI_IO_API_KEY --type secret_text
 # 只有激活 x.user-timeline 前才需要：
-npx wrangler secret put X_API_BEARER_TOKEN
+npx cf workers secrets update X_API_BEARER_TOKEN --type secret_text
 ```
 
-通过 Cloudflare Dashboard 或一次性的 `wrangler d1 execute --remote --command` 事务更新运行数据，并同步维护 `source_routes`；不要把真实账号 INSERT 放进 migration、seed SQL 或其他 Git 跟踪文件。每个 connector 使用稳定 key、不带 `@` 的 `userName`、`active/paused/archived` 状态和独立轮询参数；暂停 connector 不会删除 cursor/high-water。
+通过 Cloudflare Dashboard 或一次性的 `cf d1 query "$CLOUDFLARE_D1_DATABASE_ID" --sql` 事务更新运行数据，并同步维护 `source_routes`；不要把真实账号 INSERT 放进 migration、seed SQL 或其他 Git 跟踪文件。每个 connector 使用稳定 key、不带 `@` 的 `userName`、`active/paused/archived` 状态和独立轮询参数；暂停 connector 不会删除 cursor/high-water。
 
 轮询间隔、page budget 和 replies 开关属于每个 connector 的 `poll_interval_seconds` / `config_json`，不再由全局 Worker binding 控制。合并搜索额外使用 `handles` 和 `overlapSeconds`。每个 connector 使用独立、稳定的 checkpoint；若单次达到 page budget，下一次到期 Cron 会从 `source_connector_checkpoints` 中保存的 cursor 续拉。
 
@@ -183,15 +183,16 @@ curl "http://localhost:8787/cdn-cgi/handler/scheduled?cron=0+4+*+*+*&format=json
 常用命令：
 
 ```bash
-npm run cf:types:check            # Cloudflare binding 类型
+npm run build                     # Vite + Build Output v1 构建
+npm run cf:types:check            # 生成 Cloudflare binding 类型
 npm run ts:check                  # TypeScript
 npm run lint                      # 浮动 Promise 等 Worker 规则
 npm test                          # workerd tests
 npm run db:schema:check           # schema、约束与索引计划
 npm run db:migrate:local          # 当前数据库本地 migration
-npm run db:migrations:list:remote # 当前数据库远端 migration 状态
+npm run db:migrations:list:remote # 当前数据库远端 migration 状态（需设置 CLOUDFLARE_D1_DATABASE_ID）
 npm run db:migrate:remote         # 当前数据库远端 migration（CI 使用）
-npm run deploy:dry                # bundle + Workers 校验
+npm run deploy:dry                # 构建 + cf 预构建 dry-run 校验
 npm run check                     # 完整检查
 ```
 

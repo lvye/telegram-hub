@@ -32,6 +32,17 @@ export interface TwitterApiIoUserAdapterConfig {
 	bootstrapUserName?: string;
 }
 
+export interface SocialDataSearchAdapterConfig {
+	apiKey: string;
+	endpoint: string;
+	handles: string[];
+	includeReplies: boolean;
+	initializationAt: number;
+	maxPages: number;
+	overlapSeconds: number;
+	providerStateKey: string;
+}
+
 export interface TwitterApiIoSearchAdapterConfig {
 	apiKey: string;
 	endpoint: string;
@@ -56,6 +67,7 @@ export interface XOfficialUserAdapterConfig {
 
 export interface AppConfig {
 	destinations: DeliveryDestinationConfig[];
+	socialData: { apiKey: string | null };
 	twitterApiIo: { apiKey: string | null };
 	xOfficial: { bearerToken: string | null };
 	ingestion: {
@@ -78,12 +90,13 @@ export interface AppConfig {
 }
 
 export function getConfig(env: Env): AppConfig {
-	const opt = env as Env & { READINESS_TOKEN?: string; TWITTERAPI_IO_API_KEY?: string; X_API_BEARER_TOKEN?: string };
+	const opt = env as Env & { READINESS_TOKEN?: string; SOCIALDATA_API_KEY?: string; TWITTERAPI_IO_API_KEY?: string; X_API_BEARER_TOKEN?: string };
 	return {
 		destinations: [
 			{ destinationKey: 'telegram:IT_HOME', chatId: requiredString(env.IT_HOME_CHAT_ID, 'IT_HOME_CHAT_ID', 'Missing required binding:'), parseMode: 'HTML', messageFormat: 'article' },
 			{ destinationKey: 'telegram:TWITTER', chatId: requiredString(env.TWITTER_CHAT_ID, 'TWITTER_CHAT_ID', 'Missing required binding:'), parseMode: 'HTML', messageFormat: 'twitter' },
 		],
+		socialData: { apiKey: stringValue(opt.SOCIALDATA_API_KEY) },
 		twitterApiIo: { apiKey: stringValue(opt.TWITTERAPI_IO_API_KEY) },
 		xOfficial: { bearerToken: stringValue(opt.X_API_BEARER_TOKEN) },
 		ingestion: {

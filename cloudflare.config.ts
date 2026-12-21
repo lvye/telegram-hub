@@ -72,9 +72,10 @@ export default defineConfig(({ mode }) => {
 					maxConcurrency: 1,
 				}),
 			],
-			// TWITTERAPI_IO_API_KEY is optional and only required by an active
-			// twitterapi-io connector. X_API_BEARER_TOKEN is optional and only required
-			// by an active x.user-timeline connector.
+			// SOCIALDATA_API_KEY is optional and only required by an active
+			// socialdata.search connector. TWITTERAPI_IO_API_KEY is optional and only
+			// required by an active twitterapi-io connector. X_API_BEARER_TOKEN is
+			// optional and only required by an active x.user-timeline connector.
 			// READINESS_TOKEN is optional; when set, GET /health/ready requires
 			// an "Authorization: Bearer <token>" header.
 			env: {

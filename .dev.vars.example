@@ -4,6 +4,9 @@ TELEGRAM_BOT_TOKEN=your-telegram-bot-token
 IT_HOME_CHAT_ID=your-it-home-chat-id
 TWITTER_CHAT_ID=your-twitter-chat-id
 
+# Optional: required only by an active socialdata.search connector.
+# SOCIALDATA_API_KEY=your-socialdata-api-key
+
 # Optional: required only by an active twitterapi-io.user-timeline connector.
 # TWITTERAPI_IO_API_KEY=your-twitterapi-io-api-key
 

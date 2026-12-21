@@ -111,6 +111,7 @@ Twitter 账号作为 D1 `sources` 和 `source_connectors` 运行数据维护，�
 
 - `nitter.user-timeline`：逐账号请求 connector `config_json` 中的 `{baseUrl}/{userName}/rss`；
 - `twitterapi-io.user-timeline`：旧的逐账号 TwitterAPI.io 时间线接口；
+- `socialdata.search`：通过 SocialData `GET /twitter/search` 把多个 `handles` 合并成一次高级搜索，使用固定时间窗口、重叠保护和可恢复分页；
 - `twitterapi-io.search`：把多个 `handles` 合并成一次 Advanced Search，使用固定时间窗口、重叠保护和可恢复分页；
 - `x.user-timeline`：X 官方用户时间线接口，首次解析并缓存用户 ID，之后通过 `since_id` 增量读取。
 
@@ -121,6 +122,7 @@ provider 切换通过同时维护 active/paused connector 完成，所有 Twitte
 API key 只保存在 Worker secret；账号及 provider 配置由 D1 的 `sources`、`source_connectors` 维护：
 
 ```bash
+npx cf workers secrets update SOCIALDATA_API_KEY --type secret_text
 npx cf workers secrets update TWITTERAPI_IO_API_KEY --type secret_text
 # 只有激活 x.user-timeline 前才需要：
 npx cf workers secrets update X_API_BEARER_TOKEN --type secret_text

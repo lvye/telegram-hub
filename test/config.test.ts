@@ -32,12 +32,15 @@ describe('runtime configuration', () => {
 		const withoutApi = getConfig(BASE_ENV);
 		const withApi = getConfig({
 			...BASE_ENV,
+			SOCIALDATA_API_KEY: 'socialdata-key',
 			TWITTERAPI_IO_API_KEY: 'api-key',
 			X_API_BEARER_TOKEN: 'x-token',
 		} as Env);
 
+		expect(withoutApi.socialData.apiKey).toBeNull();
 		expect(withoutApi.twitterApiIo.apiKey).toBeNull();
 		expect(withoutApi.xOfficial.bearerToken).toBeNull();
+		expect(withApi.socialData.apiKey).toBe('socialdata-key');
 		expect(withApi.twitterApiIo.apiKey).toBe('api-key');
 		expect(withApi.xOfficial.bearerToken).toBe('x-token');
 	});

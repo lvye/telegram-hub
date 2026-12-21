@@ -7,6 +7,7 @@ import { IngestionService } from './ingestion-service';
 import { NitterUserSourceAdapter } from './nitter-source-adapter';
 import { fetchNitterRssOverTls } from './nitter-tls-client';
 import { RssSourceAdapter } from './rss-source-adapter';
+import { SocialDataSearchSourceAdapter } from './socialdata-search-source-adapter';
 import { SourceAdapterRegistry, validateSourceDefinition } from './source-adapter-registry';
 import { D1SourceCatalog } from './source-catalog';
 import { TwitterApiIoUserSourceAdapter } from './twitter-api-source-adapter';
@@ -75,6 +76,7 @@ export function defaultSourceAdapterRegistry(repository: IngestionRepository): S
 	return new SourceAdapterRegistry()
 		.register(new RssSourceAdapter(repository))
 		.register(new NitterUserSourceAdapter(checkpoints, fetchNitterRssOverTls, repository))
+		.register(new SocialDataSearchSourceAdapter(checkpoints))
 		.register(new TwitterApiIoUserSourceAdapter(checkpoints))
 		.register(new TwitterApiIoSearchSourceAdapter(checkpoints))
 		.register(new XOfficialUserSourceAdapter(checkpoints, checkpoints));

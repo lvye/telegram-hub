@@ -280,6 +280,43 @@ describe('D1SourceCatalog', () => {
 			}),
 		]);
 	});
+
+	it('builds SocialData combined search configuration only when active and configured with SOCIALDATA_API_KEY', async () => {
+		await seedConnector({
+			sourceKey: 'twitter:search:socialdata',
+			sourceType: 'twitter_search',
+			identityNamespace: 'twitter:status',
+			connectorKey: 'socialdata:search:five-accounts',
+			providerKey: 'socialdata',
+			adapterKey: 'socialdata.search',
+			pollSeconds: 300,
+			config: {
+				endpoint: 'https://api.socialdata.tools/twitter/search',
+				handles: ['MacroMargin', 'OpenAI'],
+				includeReplies: false,
+				maxPages: 5,
+				overlapSeconds: 120,
+			},
+			initializedAt: NOW - 600,
+		});
+
+		await expect(new D1SourceCatalog(env.DB, getConfig(env)).list())
+			.rejects.toThrow('requires SOCIALDATA_API_KEY');
+		const sdConfig = getConfig({ ...env, SOCIALDATA_API_KEY: 'sd-key' } as Env);
+		await expect(new D1SourceCatalog(env.DB, sdConfig).list()).resolves.toEqual([
+			expect.objectContaining({
+				sourceId: 'socialdata:search:five-accounts',
+				adapterKey: 'socialdata.search',
+				config: expect.objectContaining({
+					apiKey: 'sd-key',
+					endpoint: 'https://api.socialdata.tools/twitter/search',
+					handles: ['MacroMargin', 'OpenAI'],
+					initializationAt: NOW - 600,
+					overlapSeconds: 120,
+				}),
+			}),
+		]);
+	});
 });
 
 interface ConnectorSeed {

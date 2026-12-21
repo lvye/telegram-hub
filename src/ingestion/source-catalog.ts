@@ -3,6 +3,7 @@ import {
 	type AppConfig,
 	type NitterUserAdapterConfig,
 	type RssSourceAdapterConfig,
+	type SocialDataSearchAdapterConfig,
 	type TwitterApiIoSearchAdapterConfig,
 	type TwitterApiIoUserAdapterConfig,
 	type XOfficialUserAdapterConfig,
@@ -11,6 +12,7 @@ import type { SourceCatalog, SourceDefinition, SourceRouteDefinition, SourceRout
 import { boundedInteger, jsonObject, requiredString, stringValue } from '../utils/text';
 import { NITTER_USER_ADAPTER_KEY } from './nitter-source-adapter';
 import { RSS_SOURCE_ADAPTER_KEY } from './rss-source-adapter';
+import { SOCIALDATA_SEARCH_ADAPTER_KEY } from './socialdata-search-source-adapter';
 import { TWITTER_API_IO_USER_ADAPTER_KEY } from './twitter-api-source-adapter';
 import { TWITTER_API_IO_SEARCH_ADAPTER_KEY } from './twitterapi-io-search-source-adapter';
 import { X_OFFICIAL_USER_ADAPTER_KEY } from './x-official-source-adapter';
@@ -85,6 +87,11 @@ export class D1SourceCatalog implements SourceCatalog {
 		if (row.adapter_key === TWITTER_API_IO_USER_ADAPTER_KEY) {
 			if (!this.config.twitterApiIo.apiKey) throw new Error(`${prefix} requires TWITTERAPI_IO_API_KEY`);
 			return { ...base, config: { apiKey: this.config.twitterApiIo.apiKey, bootstrapUserName: stringValue(stored.userName) ?? undefined, endpoint: requiredString(stored.endpoint, 'endpoint', prefix), includeReplies: Boolean(stored.includeReplies), initializationAt: row.initialized_at, maxPages: boundedInteger(stored.maxPages, 'maxPages', 1, Number.MAX_SAFE_INTEGER, prefix), providerStateKey: row.source_id, userId: stringValue(stored.userId), userName: stringValue(stored.userName) } satisfies TwitterApiIoUserAdapterConfig };
+		}
+		if (row.adapter_key === SOCIALDATA_SEARCH_ADAPTER_KEY) {
+			if (!this.config.socialData.apiKey) throw new Error(`${prefix} requires SOCIALDATA_API_KEY`);
+			if (!Array.isArray(stored.handles) || stored.handles.length === 0) throw new Error(`${prefix} handles must be a non-empty string array`);
+			return { ...base, config: { apiKey: this.config.socialData.apiKey, endpoint: requiredString(stored.endpoint, 'endpoint', prefix), handles: stored.handles.map((h) => requiredString(h, 'handles', prefix)), includeReplies: requiredBool(stored.includeReplies, 'includeReplies', prefix), initializationAt: row.initialized_at, maxPages: boundedInteger(stored.maxPages, 'maxPages', 1, Number.MAX_SAFE_INTEGER, prefix), overlapSeconds: boundedInteger(stored.overlapSeconds, 'overlapSeconds', 0, Number.MAX_SAFE_INTEGER, prefix), providerStateKey: row.source_id } satisfies SocialDataSearchAdapterConfig };
 		}
 		if (row.adapter_key === TWITTER_API_IO_SEARCH_ADAPTER_KEY) {
 			if (!this.config.twitterApiIo.apiKey) throw new Error(`${prefix} requires TWITTERAPI_IO_API_KEY`);
